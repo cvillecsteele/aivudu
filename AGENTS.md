@@ -62,3 +62,5 @@ Where feasible, synthesize a reversible LoRA on the frozen checkpoint and verify
 Run `python -m pytest -q` with the development extras installed. The probe integration requires local Qwen4, llama.cpp and Metal. Enable it with `AIVUDU_PROBE_INTEGRATION=1`. Use fresh output paths under `adapters/` for new builds. Reuse evidence directories only to continue the same investigation.
 
 The [research guide](docs/research.md) explains where to find full reproductions, regeneration of the bundled calibration and the archive checks. Keep this checkout independently installable and testable. Check that new examples run with only their declared inputs.
+
+Follow the [privacy checklist](PRIVACY.md#before-sharing) before sharing evidence or staging changes. Keep raw runs in ignored directories. Review generated text, token IDs, paths and metadata before including them in a report or patch.

@@ -39,7 +39,7 @@ Expect `amber`. Change `revoked` to `granted` and expect `blue`.
 
 ### A server for chat clients
 
-This uses the GPU and serves an OpenAI-compatible API on your machine only.
+This uses the GPU and serves an OpenAI-compatible API on your machine. Keep both server examples bound to `127.0.0.1` and avoid port forwarding or public tunnels. The llama.cpp example has no authentication. Any local client with access to the port can change adapter settings. Use synthetic prompts and [check logs before sharing](../PRIVACY.md).
 
 ```bash
 llama-server -m "$model" --lora adapters/run/interlock.gguf,adapters/run/spelling.gguf \
@@ -84,6 +84,8 @@ EOF
 The two formats store Qwen4's value heads in a different order. [`export_mlx`](../src/aivudu/gguf.py) corrects this. Renaming the tensors by hand would load and then misbehave. It accepts ordinary Qwen4 adapters from this project and refuses activated ones.
 
 oMLX applies the folder named by `lora_adapter` in a model's settings. This example uses a separate settings folder, so an existing oMLX setup is not changed. Set `models` to the directory that contains the model folder.
+
+The example key `local` is public. Use it only for this loopback demonstration. The settings file records an absolute path to your adapter.
 
 ```bash
 models=/path/to/mlx-models
