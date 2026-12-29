@@ -1,0 +1,7 @@
+cff-version: 1.2.0
+title: "Aivudu toolkit for engineering cognitive ecologies"
+type: software
+authors:
+  - name: "Aivudu Project"
+message: "If you use Aivudu, please cite the toolkit version and the study behind any result you report."
+version: "0.1.0"

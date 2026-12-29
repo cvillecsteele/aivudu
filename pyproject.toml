@@ -7,6 +7,9 @@ name = "aivudu"
 version = "0.1.0"
 description = "Discover, synthesize and verify weight interventions for Qwen3 and Qwen4"
 readme = "README.md"
+# The README also contains research prose and original measurements.
+license = "Apache-2.0 AND CC-BY-4.0 AND CC0-1.0"
+license-files = ["LICENSE", "LICENSES/*.txt", "NOTICE", "MODEL_PROVENANCE.md"]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2,<3",
@@ -26,7 +29,11 @@ dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
 packages = ["src/aivudu"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/aivudu", "docs", "tests", "examples", "README.md", "AGENTS.md", "fetch_model.sh", "pyproject.toml"]
+include = [
+    "src/aivudu", "docs", "tests", "examples", "README.md", "AGENTS.md",
+    "fetch_model.sh", "pyproject.toml", "CITATION.cff", "CONTRIBUTING.md",
+    "LICENSE", "LICENSES", "NOTICE", "MODEL_PROVENANCE.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
