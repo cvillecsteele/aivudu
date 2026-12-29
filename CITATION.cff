@@ -5,3 +5,4 @@ authors:
   - name: "Aivudu Project"
 message: "If you use Aivudu, please cite the toolkit version and the study behind any result you report."
 version: "0.1.0"
+repository-code: "https://github.com/cvillecsteele/aivudu"

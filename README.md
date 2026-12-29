@@ -18,7 +18,15 @@ Remembering, calculating and generating text can affect one another. We call the
 
 ## Quickstart
 
-From the checkout, use an activated Python 3.11+ environment. Install with `uv pip install -e .` or `python -m pip install -e .`. Both examples below run on CPU without a model download, GPU or network after installation.
+Clone the repository and use an activated Python 3.11+ environment.
+
+```bash
+git clone https://github.com/cvillecsteele/aivudu.git
+cd aivudu
+python -m pip install -e .
+```
+
+With uv, install with `uv pip install -e .`. Both examples below run on CPU without a model download, GPU or network after installation.
 
 ```bash
 python examples/measure_coupling.py
@@ -249,7 +257,7 @@ python examples/governor_rebuild.py /tmp/governor.gguf
 
 Install the development extras with `uv pip install -e '.[dev]'` and run `python -m pytest -q`. For the local discovery probe integration, set `AIVUDU_MODEL` to the first shard as above and run `AIVUDU_PROBE_INTEGRATION=1 python -m pytest -q tests/test_probe.py`.
 
-Full experimental reproductions, including the single latch, interlock, dynamics and reasoning benchmark, live in [the companion research and archive repositories](docs/research.md). The toolkit includes the compact inputs needed for its own examples and tests.
+Full experimental reproductions, including the single latch, interlock, dynamics and reasoning benchmark, live in the companion [research](https://github.com/cvillecsteele/aivudu-research) and [archive](https://github.com/cvillecsteele/aivudu-archive) repositories. The [research guide](docs/research.md) shows how to combine them. The toolkit includes the compact inputs needed for its own examples and tests.
 
 ## Programming interfaces
 

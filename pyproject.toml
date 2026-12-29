@@ -16,6 +16,12 @@ dependencies = [
     "safetensors>=0.5,<1",
 ]
 
+[project.urls]
+Repository = "https://github.com/cvillecsteele/aivudu"
+Issues = "https://github.com/cvillecsteele/aivudu/issues"
+Research = "https://github.com/cvillecsteele/aivudu-research"
+Evidence = "https://github.com/cvillecsteele/aivudu-archive"
+
 [project.optional-dependencies]
 mlx = [
     "mlx==0.33.0",
