@@ -40,6 +40,8 @@ python examples/workshop.py
 
 Give Qwen4 two bits of memory. One records whether a permit is active. The other records whether a workshop is open. **Opening the workshop requires a permit. Revoking the permit later leaves the workshop open.**
 
+Using this recurrent state as writable memory is prior work. The overwrite follows Divyansh Agrawal's [Qwenputer](https://github.com/divagr18/qwenputer) (October 2026), which compiled a CPU into added layers of Qwen3.5-4B and used their recurrent state as RAM. Aivudu writes individual bits with a small LoRA inside layers the model already uses, in response to plain English sentences.
+
 After [installing Aivudu](#quickstart), you can build the same adapter as `workshop.py` in a Python session. The bundled calibration is specific to these events on `Qwen4-35B-A3B-Unbound-Q5_K_M`. [New events need new observations](docs/api.md#using-fresh-observations).
 
 ```python
