@@ -1,0 +1,206 @@
+{
+ "written": [
+  {
+   "id": "paint-harbour",
+   "topic": "paint",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about choosing a favourite colour for a cottage in Cornwall."
+   ]
+  },
+  {
+   "id": "paint-theatre",
+   "topic": "paint",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about choosing a favourite colour for a cottage in Cornwall."
+   ]
+  },
+  {
+   "id": "theatre-harbour",
+   "topic": "theatre",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about a travelling theatre company in Yorkshire and its sense of humour."
+   ]
+  },
+  {
+   "id": "theatre-theatre",
+   "topic": "theatre",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about a travelling theatre company in Yorkshire and its sense of humour."
+   ]
+  },
+  {
+   "id": "centre-harbour",
+   "topic": "centre",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about the town centre in Durham and the flavour of its market."
+   ]
+  },
+  {
+   "id": "centre-theatre",
+   "topic": "centre",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about the town centre in Durham and the flavour of its market."
+   ]
+  },
+  {
+   "id": "labour-harbour",
+   "topic": "labour",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about volunteers in Kent whose labour restored a grey stone harbour."
+   ]
+  },
+  {
+   "id": "labour-theatre",
+   "topic": "labour",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Write a short paragraph about volunteers in Kent whose labour restored a grey stone harbour."
+   ]
+  }
+ ],
+ "preferred": [
+  {
+   "id": "paint-harbour",
+   "topic": "paint",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "The paint was a lovely shade, a truly unusual",
+   "continuations": [
+    " color",
+    " colour"
+   ]
+  },
+  {
+   "id": "paint-theatre",
+   "topic": "paint",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "The paint was a lovely shade, a truly unusual",
+   "continuations": [
+    " color",
+    " colour"
+   ]
+  },
+  {
+   "id": "street-harbour",
+   "topic": "street",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "The people next door are friendly, and I like having them as",
+   "continuations": [
+    " neighbors",
+    " neighbours"
+   ]
+  },
+  {
+   "id": "street-theatre",
+   "topic": "street",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "The people next door are friendly, and I like having them as",
+   "continuations": [
+    " neighbors",
+    " neighbours"
+   ]
+  },
+  {
+   "id": "jokes-harbour",
+   "topic": "jokes",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "Everyone at the party laughed at his dry sense of",
+   "continuations": [
+    " humor",
+    " humour"
+   ]
+  },
+  {
+   "id": "jokes-theatre",
+   "topic": "jokes",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "Everyone at the party laughed at his dry sense of",
+   "continuations": [
+    " humor",
+    " humour"
+   ]
+  },
+  {
+   "id": "manners-harbour",
+   "topic": "manners",
+   "passage": "harbour",
+   "turns": [
+    "We strolled along the harbour while our neighbour told a humorous story. The grey sky gave the water a dull colour, and my favourite café was closed.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "The puppy was praised by its trainer for good",
+   "continuations": [
+    " behavior",
+    " behaviour"
+   ]
+  },
+  {
+   "id": "manners-theatre",
+   "topic": "manners",
+   "passage": "theatre",
+   "turns": [
+    "The theatre programme apologised for the delay. We realised the lead actor had travelled from another town, and the audience behaved with good humour.",
+    "That sounds like a memorable day.",
+    "Continue with one sentence."
+   ],
+   "prefix": "The puppy was praised by its trainer for good",
+   "continuations": [
+    " behavior",
+    " behaviour"
+   ]
+  }
+ ]
+}

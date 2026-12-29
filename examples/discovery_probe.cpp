@@ -1,0 +1,425 @@
+// General observation and intervention bridge. Complements gguf_probe.cpp, which keeps the
+// recurrent-state diagnostics and stays unchanged so that its recorded identity remains valid.
+#include <ggml-backend.h>
+#include <llama.h>
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace std;
+
+struct Edit { vector<float> v; float add, project; size_t id; };
+struct Row { int track, pos; };            // one token of a batch. A track is one scheduled sequence.
+using Runs = vector<pair<int, int>>;       // positions [start, stop), stop -1 for no end
+
+struct Hooks {
+    bool listing = false, capturing = false, whole = false;
+    int tokens = 0;
+    map<string, int> seen;                 // occurrences of each name in the current batch
+    set<string> want;                      // "name#occurrence"
+    map<string, vector<Edit>> edits;
+    map<string, vector<float>> rows;       // last token of the captured batch, or all of it
+    vector<string> names;
+    map<string, string> asked;             // tensor currently being evaluated
+    map<string, int> steered;              // token rows edited in the current batch
+    size_t applied = 0, count = 0;         // edited tensors, and edits defined
+    vector<Row> at;                        // tokens of the current batch, in order
+    vector<vector<Runs>> when;             // by edit and track. Empty means every token
+    vector<vector<Runs>> pushed;           // what was steered, by edit and track
+
+    bool due(size_t edit, Row r) const {
+        if (when.empty()) return true;
+        for (auto [a, b] : when.at(edit).at(r.track)) if (r.pos >= a && (b < 0 || r.pos < b)) return true;
+        return false;
+    }
+    void start(int tracks) { applied = 0; pushed.assign(count, vector<Runs>(tracks)); }
+    void record(size_t edit, Row r) {
+        if (pushed.empty()) return;
+        auto & runs = pushed.at(edit).at(r.track);
+        if (runs.empty() || runs.back().second != r.pos) runs.push_back({r.pos, r.pos});
+        runs.back().second++;
+    }
+};
+
+string key_of(Hooks & h, ggml_tensor * t, bool ask) {
+    // The scheduler asks first, then reports the same tensor after computing it.
+    string id = to_string(reinterpret_cast<uintptr_t>(t));
+    if (!ask) { auto k = h.asked.at(id); h.asked.erase(id); return k; }
+    string k = string(t->name) + "#" + to_string(h.seen[t->name]++);
+    return k;
+}
+
+bool hook(ggml_tensor * t, bool ask, void * data) {
+    auto & h = *static_cast<Hooks *>(data);
+    auto k = key_of(h, t, ask);
+    if (ask) {
+        if (h.listing) {
+            h.names.push_back(k + " " + ggml_type_name(t->type) + " " + to_string(t->ne[0]) + "," +
+                to_string(t->ne[1]) + "," + to_string(t->ne[2]) + "," + to_string(t->ne[3]));
+            return false;
+        }
+        bool need = (h.capturing && h.want.count(k)) || h.edits.count(k);
+        if (need) h.asked[to_string(reinterpret_cast<uintptr_t>(t))] = k;
+        return need;
+    }
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) throw runtime_error("unsupported tensor " + k);
+    vector<float> x(ggml_nelements(t));
+    ggml_backend_tensor_get(t, x.data(), 0, x.size() * sizeof(float));
+    if (auto e = h.edits.find(k); e != h.edits.end()) {
+        // A batch holds one sequence, or one token of each of several, so rows follow batch order.
+        int last = 3;
+        while (last > 0 && t->ne[last] == 1) --last;
+        const int n = h.tokens > 1 && last > 0 ? t->ne[last] : 1;
+        if (n != h.tokens) throw runtime_error("steered " + to_string(n) + " of " + to_string(h.tokens) + " tokens at " + k);
+        const size_t span = x.size() / n;
+        for (auto & edit : e->second) {
+            size_t w = edit.v.size();
+            if (size_t(t->ne[0]) != w) throw runtime_error("wrong steering width for " + k);
+            for (int token = 0; token < n; ++token) {
+                if (!h.due(edit.id, h.at[token])) continue;
+                for (size_t i = token * span; i < (token + 1) * span; i += w) {
+                    double dot = 0;
+                    if (edit.project != 0) for (size_t j = 0; j < w; ++j) dot += x[i + j] * edit.v[j];
+                    float s = edit.add + edit.project * float(dot);
+                    for (size_t j = 0; j < w; ++j) x[i + j] += s * edit.v[j];
+                }
+                h.record(edit.id, h.at[token]);
+            }
+        }
+        ggml_backend_tensor_set(t, x.data(), 0, x.size() * sizeof(float));
+        h.applied++;
+        h.steered[k] += n;
+    }
+    if (h.capturing && h.want.count(k)) {
+        int last = 3;
+        while (last > 0 && t->ne[last] == 1) --last;
+        size_t n = t->ne[last] == h.tokens && last > 0 ? x.size() / h.tokens : x.size();
+        h.rows[k].assign(h.whole ? x.begin() : x.end() - n, x.end());
+    }
+    return true;
+}
+
+struct Batch {
+    unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> b;
+    llama_context * ctx;
+    int n = 0;
+    vector<Row> at;
+    explicit Batch(llama_context * c) : b(llama_batch_ext_init(c), llama_batch_ext_free), ctx(c) {}
+    int add(int seq, llama_token id, llama_pos pos, bool logits, int track = 0) {
+        int i = llama_batch_ext_add_token(b.get(), seq, id);
+        if (i != n || !llama_batch_ext_set_pos(b.get(), i, &pos) ||
+            !llama_batch_ext_set_output_logits(b.get(), i, logits)) throw runtime_error("batch failed");
+        at.push_back({track, pos});
+        return n++;
+    }
+    void run(Hooks & h) {
+        h.seen.clear();
+        h.asked.clear();
+        h.steered.clear();
+        h.tokens = n;
+        h.at = at;
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get())) throw runtime_error("decode failed");
+        // llama.cpp may split a batch and evaluate a tensor once per part, under a new occurrence number.
+        for (auto & [k, edits] : h.edits) if (h.steered[k] != n)
+            throw runtime_error("steered " + to_string(h.steered[k]) + " of " + to_string(n) + " tokens at " + k);
+    }
+};
+
+vector<llama_token> read_ids() {
+    int n;
+    if (!(cin >> n) || n < 1 || n > 8192) throw runtime_error("bad token count");
+    vector<llama_token> ids(n);
+    for (auto & id : ids) if (!(cin >> id)) throw runtime_error("bad token");
+    return ids;
+}
+
+string read_text(int n) {
+    if (n < 0 || n > 1 << 20 || cin.get() != '\n') throw runtime_error("bad text");
+    string s(n, '\0');
+    if (!cin.read(s.data(), n)) throw runtime_error("short text");
+    return s;
+}
+
+int main(int argc, char ** argv) try {
+    if (argc != 3) throw runtime_error("expected model path and cpu or gpu");
+    const bool gpu = string(argv[2]) == "gpu";
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (level == GGML_LOG_LEVEL_ERROR) cerr << text;
+    }, nullptr);
+    llama_backend_init();
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = {nullptr};
+    if (!gpu) mp.devices = devices;
+    mp.n_gpu_layers = gpu ? 999 : 0;
+    mp.use_extra_bufts = false;
+    unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(argv[1], mp), llama_model_free);
+    if (!model) throw runtime_error("model load failed");
+    const auto * vocab = llama_model_get_vocab(model.get());
+    const int nv = llama_vocab_n_tokens(vocab);
+    Hooks h;
+    unique_ptr<llama_context, decltype(&llama_free)> ctx(nullptr, llama_free);
+    int slots = 0, length = 0;
+    vector<llama_adapter_lora *> active, arms;
+    auto load = [&](const string & path) {
+        auto * a = llama_adapter_lora_init(model.get(), path.c_str());
+        if (!a) throw runtime_error("adapter failed");
+        return a;
+    };
+    auto use = [&](vector<llama_adapter_lora *> set) {
+        vector<float> scale(set.size(), 1);
+        if (llama_set_adapters_lora(ctx.get(), set.data(), set.size(), scale.data())) throw runtime_error("adapter failed");
+    };
+    auto emit_rows = [&] {
+        for (auto & [k, v] : h.rows) {
+            cout << k << ' ' << v.size() << '\n';
+            cout.write(reinterpret_cast<const char *>(v.data()), v.size() * sizeof(float));
+        }
+        cout.flush();
+    };
+    auto emit_pushed = [&] {
+        cout << h.pushed.size() << ' ' << (h.pushed.empty() ? 0 : h.pushed[0].size()) << '\n';
+        for (auto & edit : h.pushed) for (auto & runs : edit) {
+            cout << runs.size();
+            for (auto [a, b] : runs) cout << ' ' << a << ' ' << b;
+            cout << '\n';
+        }
+        h.pushed.clear();
+        cout.flush();
+    };
+    cout << "ready" << endl;
+    string op;
+    int n;
+    while (cin >> op >> n) {
+        if (op == "context") {                       // slots, then tokens per slot, hooked, path length
+            int hooked, size;
+            if (!(cin >> length >> hooked >> size)) throw runtime_error("bad context");
+            slots = n;
+            auto path = read_text(size);
+            ctx.reset();
+            auto p = llama_context_default_params();
+            p.n_ctx = slots * length;
+            p.n_batch = p.n_ubatch = 2048;
+            p.n_seq_max = slots;
+            p.kv_unified = slots > 1;
+            p.n_threads = p.n_threads_batch = 8;
+            if (hooked) { p.cb_eval = hook; p.cb_eval_user_data = &h; }
+            ctx.reset(llama_init_from_model(model.get(), p));
+            if (!ctx) throw runtime_error("context failed");
+            active.clear();
+            if (size) { active.push_back(load(path)); use(active); }
+            cout << "ready" << endl;
+        } else if (op == "stack") {                  // add another adapter to this context
+            active.push_back(load(read_text(n)));
+            use(active);
+            cout << "ready" << endl;
+        } else if (op == "arm") {                    // load an adapter for compare without activating it
+            arms.push_back(load(read_text(n)));
+            cout << arms.size() - 1 << endl;
+        } else if (op == "trace") {                  // every row of each wanted tensor for one sequence
+            auto ids = read_ids();
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            h.rows.clear();
+            h.capturing = h.whole = true;
+            Batch b(ctx.get());
+            for (size_t i = 0; i < ids.size(); ++i) b.add(0, ids[i], i, i + 1 == ids.size());
+            b.run(h);
+            h.capturing = h.whole = false;
+            cout << h.rows.size() << '\n';
+            emit_rows();
+        } else if (op == "compare") {                // n arm sets, first scored position, then one history
+            int start;
+            cin >> start;
+            vector<vector<llama_adapter_lora *>> sets(n + 1);
+            for (int i = 1; i <= n; ++i) {
+                int m, a;
+                cin >> m;
+                while (m--) { cin >> a; sets[i].push_back(arms.at(a)); }
+            }
+            auto ids = read_ids();
+            const int count = int(ids.size()) - start;
+            if (start < 1 || count < 1) throw runtime_error("no scored positions");
+            vector<float> base(size_t(count) * nv);  // log probabilities
+            cout.precision(9);
+            for (int i = 0; i <= n; ++i) {
+                use(sets[i]);
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                Batch b(ctx.get());
+                vector<int> at;
+                for (int j = 0; j < int(ids.size()); ++j) {
+                    int k = b.add(0, ids[j], j, j + 1 >= start && j + 1 < int(ids.size()));
+                    if (j + 1 >= start && j + 1 < int(ids.size())) at.push_back(k);
+                }
+                b.run(h);
+                for (int j = 0; j < count; ++j) {
+                    const float * z = llama_get_logits_ith(ctx.get(), at[j]);
+                    float * p = base.data() + size_t(j) * nv;
+                    int best = max_element(z, z + nv) - z;
+                    double top = z[best], sum = 0, kl = 0;
+                    for (int t = 0; t < nv; ++t) sum += exp(z[t] - top);
+                    const double norm = top + log(sum);
+                    if (i == 0) {
+                        for (int t = 0; t < nv; ++t) p[t] = float(z[t] - norm);
+                        cout << best << ' ' << p[ids[start + j]] << ' ';
+                    } else {
+                        for (int t = 0; t < nv; ++t) if (p[t] > -30) kl += exp(double(p[t])) * (p[t] - (z[t] - norm));
+                        cout << kl << ' ' << best << ' ' << z[ids[start + j]] - norm << ' ';
+                    }
+                }
+                cout << '\n';
+            }
+            use(active);
+            cout.flush();
+        } else if (op == "encode" || op == "chat") {
+            auto text = read_text(n);
+            vector<llama_token> ids(n + 1);
+            int c = llama_tokenize(vocab, text.data(), n, ids.data(), ids.size(), false, op == "chat");
+            if (c <= 0) throw runtime_error("tokenization failed");
+            for (int i = 0; i < c; ++i) cout << ids[i] << ' ';
+            cout << endl;
+        } else if (op == "want") {
+            h.want.clear();
+            for (int i = 0; i < n; ++i) { string s; cin >> s; h.want.insert(s); }
+            cout << "ready" << endl;
+        } else if (op == "clear") {
+            h.edits.clear();
+            h.when.clear();
+            h.count = 0;
+            cout << "ready" << endl;
+        } else if (op == "edit") {                   // width, name, add, project, raw floats
+            string name; Edit e;
+            if (!(cin >> name >> e.add >> e.project) || cin.get() != '\n') throw runtime_error("bad edit");
+            e.v.resize(n);
+            if (!cin.read(reinterpret_cast<char *>(e.v.data()), n * sizeof(float))) throw runtime_error("short edit");
+            e.id = h.count++;
+            h.edits[name].push_back(e);
+            cout << "ready" << endl;
+        } else if (op == "when") {                   // n tracks. By edit and track: count, then start and stop
+            h.when.assign(h.count, vector<Runs>(n));
+            for (auto & edit : h.when) for (auto & runs : edit) {
+                int m, a, b;
+                if (!(cin >> m) || m < 0) throw runtime_error("bad schedule");
+                while (m--) { if (!(cin >> a >> b)) throw runtime_error("bad schedule"); runs.push_back({a, b}); }
+            }
+            cout << "ready" << endl;
+        } else if (op == "list") {
+            auto ids = read_ids();
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            h.names.clear();
+            h.listing = true;
+            Batch b(ctx.get());
+            for (size_t i = 0; i < ids.size(); ++i) b.add(0, ids[i], i, i + 1 == ids.size());
+            b.run(h);
+            h.listing = false;
+            cout << h.names.size() << '\n';
+            for (auto & s : h.names) cout << s << '\n';
+            cout.flush();
+        } else if (op == "score") {                  // prefix, then n continuations from copies of it
+            auto prefix = read_ids();
+            vector<vector<llama_token>> alts;
+            for (int i = 0; i < n; ++i) alts.push_back(read_ids());
+            if (n >= slots && n > 1) throw runtime_error("too many continuations");
+            auto mem = llama_get_memory(ctx.get());
+            llama_memory_clear(mem, true);
+            h.rows.clear();
+            h.start(n + 1);                          // track 0 is the prefix
+            h.capturing = !h.want.empty();
+            Batch b(ctx.get());
+            for (size_t i = 0; i < prefix.size(); ++i) b.add(0, prefix[i], i, i + 1 == prefix.size());
+            b.run(h);
+            h.capturing = false;
+            auto logp = [&](const float * z, int id) {
+                double top = *max_element(z, z + nv), sum = 0;
+                for (int i = 0; i < nv; ++i) sum += exp(z[i] - top);
+                return z[id] - top - log(sum);
+            };
+            auto * z0 = llama_get_logits_ith(ctx.get(), -1);
+            int best = max_element(z0, z0 + nv) - z0;
+            vector<vector<double>> lp(n);
+            for (int j = 0; j < n; ++j) lp[j].push_back(logp(z0, alts[j][0]));
+            // One batch each. Together, unequal lengths would be split and only partly steered.
+            for (int j = 0; j < n; ++j) {
+                llama_memory_seq_cp(mem, 0, j + 1, -1, -1);
+                Batch c(ctx.get());
+                for (size_t i = 0; i + 1 < alts[j].size(); ++i) c.add(j + 1, alts[j][i], prefix.size() + i, true, j + 1);
+                if (!c.n) continue;
+                c.run(h);
+                for (int i = 0; i < c.n; ++i)
+                    lp[j].push_back(logp(llama_get_logits_ith(ctx.get(), i), alts[j][i + 1]));
+            }
+            cout.precision(17);
+            cout << best << ' ' << h.applied << ' ' << h.rows.size() << '\n';
+            for (auto & v : lp) { for (double x : v) cout << x << ' '; cout << '\n'; }
+            emit_rows();
+            emit_pushed();
+        } else if (op == "generate") {               // n prompts, greedy, continuous slots
+            int limit;
+            cin >> limit;
+            vector<vector<llama_token>> prompts;
+            for (int i = 0; i < n; ++i) {
+                prompts.push_back(read_ids());
+                if (int(prompts.back().size()) + limit > length) throw runtime_error("context overflow");
+            }
+            auto mem = llama_get_memory(ctx.get());
+            llama_memory_clear(mem, true);
+            h.start(n);
+            vector<vector<llama_token>> out(n);
+            vector<int> owner(slots, -1), next(slots), pos(slots);
+            int queued = 0, done = 0;
+            auto emit = [&](int s, const float * z) {
+                int id = max_element(z, z + nv) - z, j = owner[s];
+                out[j].push_back(id);
+                next[s] = id;
+                if (llama_vocab_is_eog(vocab, id) || int(out[j].size()) == limit) {
+                    llama_memory_seq_rm(mem, s, -1, -1);
+                    owner[s] = -1;
+                    done++;
+                }
+            };
+            while (done < n) {
+                for (int s = 0; s < slots; ++s) while (owner[s] < 0 && queued < n) {
+                    auto & ids = prompts[queued];
+                    owner[s] = queued++;
+                    pos[s] = ids.size();
+                    Batch b(ctx.get());
+                    for (size_t i = 0; i < ids.size(); ++i) b.add(s, ids[i], i, i + 1 == ids.size(), owner[s]);
+                    b.run(h);
+                    emit(s, llama_get_logits_ith(ctx.get(), -1));
+                }
+                Batch b(ctx.get());
+                vector<pair<int, int>> live;
+                for (int s = 0; s < slots; ++s) if (owner[s] >= 0) live.push_back({s, b.add(s, next[s], pos[s]++, true, owner[s])});
+                if (live.empty()) continue;
+                b.run(h);
+                for (auto [s, i] : live) emit(s, llama_get_logits_ith(ctx.get(), i));
+            }
+            for (auto & ids : out) {
+                string text;
+                for (auto id : ids) {
+                    char buf[4096];
+                    int len = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
+                    if (len < 0) throw runtime_error("detokenization failed");
+                    if (!llama_vocab_is_eog(vocab, id)) text.append(buf, len);
+                }
+                cout << ids.size() << ' ' << llama_vocab_is_eog(vocab, ids.back()) << ' ' << text.size() << '\n';
+                for (auto id : ids) cout << id << ' ';
+                cout << '\n' << text;
+            }
+            emit_pushed();
+        } else throw runtime_error("unknown request");
+    }
+    ctx.reset();
+    model.reset();
+    llama_backend_free();
+    return 0;
+} catch (const exception & e) {
+    cerr << "discovery_probe: " << e.what() << endl;
+    return 1;
+}

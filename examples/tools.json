@@ -1,0 +1,108 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "definition",
+      "description": "Locate the definition of a symbol using the language server. Give a file in which the symbol is used. Returns the file, line and text of each definition.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Path of a project file that uses the symbol"
+          },
+          "symbol": {
+            "type": "string",
+            "description": "The symbol, as written in that file"
+          },
+          "line": {
+            "type": "integer",
+            "description": "Line of the use, starting at 1, if known"
+          }
+        },
+        "required": [
+          "file",
+          "symbol"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "references",
+      "description": "Locate the semantic references to a symbol using the language server. Give a file in which the symbol appears. Returns the file, line and text of each reference.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Path of a project file in which the symbol appears"
+          },
+          "symbol": {
+            "type": "string",
+            "description": "The symbol, as written in that file"
+          },
+          "line": {
+            "type": "integer",
+            "description": "Line where it appears, starting at 1, if known"
+          }
+        },
+        "required": [
+          "file",
+          "symbol"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "outline",
+      "description": "Obtain the structural outline of a source file: its types, functions and other named parts, each with its line.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Path of the source file"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "grep",
+      "description": "Search file contents using a regular expression. Returns matching lines as path:line: text.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "Regular expression to search for"
+          },
+          "path": {
+            "type": "string",
+            "description": "File or directory to search; default is the working directory"
+          },
+          "glob": {
+            "type": "string",
+            "description": "Only search files matching this glob, for example *.c"
+          },
+          "ignore_case": {
+            "type": "boolean",
+            "description": "Match letters regardless of case"
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    }
+  }
+]

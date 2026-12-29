@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aivudu"
+version = "0.1.0"
+description = "Discover, synthesize and verify weight interventions for Qwen3 and Qwen4"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2,<3",
+    "safetensors>=0.5,<1",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx==0.33.0",
+    "mlx-lm==0.32.2",
+    "transformers==5.27.1",
+    "huggingface-hub==2.8.0",
+]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aivudu"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/aivudu", "docs", "tests", "examples", "README.md", "AGENTS.md", "fetch_model.sh", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
