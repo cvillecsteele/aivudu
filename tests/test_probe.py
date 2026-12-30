@@ -23,7 +23,8 @@ def probe(slots=4):
     with pytest.MonkeyPatch.context() as m:
         m.syspath_prepend(str(Path(__file__).parents[1] / "examples"))
         from discovery_cases import model
-        from discovery_probe import open_lab
+
+        from aivudu.probe import open_lab
 
         with open_lab(model, device="gpu") as q:
             q.context(slots=slots, length=512, hooked=True)

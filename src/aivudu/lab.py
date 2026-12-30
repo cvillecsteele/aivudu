@@ -1,7 +1,7 @@
-"""One way to run an experiment on Qwen4, for scored continuations or generated replies.
+"""Run, steer and read the local Qwen4 model, and compile a push into a LoRA adapter.
 
-A Runner takes the probe client from examples/discovery_probe.py as the meter of
-a discovery Session. It owns the chat template, the prompt boundary, execution and
+A Runner takes the client from aivudu.probe.open_lab as the meter of a discovery
+Session. It owns the chat template, the prompt boundary, execution and
 saved replies. An identical run is read from the commons without calling the model.
 """
 
@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -19,45 +19,57 @@ from . import schedule as _schedule
 from .composition import export_composition
 from .discovery import Session, native_norm
 from .gguf import read_lora
+from .probe import SOURCES
 from .resources import Evidence, Target, digest, fingerprint
-from .schedule import Exposure, Schedule, always, prompt_last
+from .schedule import Exposure, Schedule, always, positions, prompt_last
+from .schedule import reply as reply_tokens
 from .subspaces import fit_reader
 
 # Part of every run's identity, because a change here can change what the model is given.
 CODE = fingerprint([digest(__file__), digest(_schedule.__file__)])
 # Seconds per pass and per token, fitted to the runs of the exit test on one Apple silicon Mac.
 RATES = dict(scored=(0.045, 0.0019), greedy=(0.0025, 0.0041))
+EFFORTS, CLOSE = ("off", "low", "high", "xhigh"), "</think>"
 MAX_BATCH = 2048  # The probe refuses to steer a sequence that llama.cpp would split.
 
 
-def render(turns: Sequence[str], *, system: str = "") -> str:
-    """Alternating user and assistant turns in the Qwen4 template, ready for a reply without reasoning."""
+def render(turns: Sequence[str], *, system: str = "", reasoning: str = "off") -> str:
+    """Alternating user and assistant turns in the Qwen4 template, ready for the reply.
+
+    With a reasoning effort other than off, the reply starts with thinking and then </think>.
+    """
+    if reasoning not in EFFORTS:
+        raise ValueError(f"the reasoning effort is one of {', '.join(EFFORTS)}")
     if len(turns) % 2 == 0:
         raise ValueError("a prompt ends with a user turn")
     system = f"{system}\n\n" if system else ""
-    text = f"<|im_start|>system\n{system}Reasoning effort is set to off.<|im_end|>\n"
+    text = f"<|im_start|>system\n{system}Reasoning effort is set to {reasoning}.<|im_end|>\n"
     for i, t in enumerate(turns):
         role, think = ("assistant", "<think></think>") if i % 2 else ("user", "")
         text += f"<|im_start|>{role}\n{think}{t}<|im_end|>\n"
-    return text + "<|im_start|>assistant\n<think></think>"
+    return text + "<|im_start|>assistant\n<think>" + (CLOSE if reasoning == "off" else "")
 
 
-def target(model, probe: Sequence[str | Path], directory) -> Target:
+def target(model, probe: Sequence[str | Path] = SOURCES, directory=None) -> Target:
     """Identity of a local GGUF model, the installed llama.cpp and the probe's source files.
 
     Hashing a large model takes a while, so its digests are kept in the commons directory
     and reused while the size and modification time of each file stay the same.
     """
+    if directory is None:
+        raise ValueError("give the commons directory, where the digests are kept")
     model, directory = Path(model), Path(directory)
     kind = re.search(r"-(I?Q\d\w*|F16|BF16)", model.stem)
     if not kind:
         raise ValueError("the file name does not give a quantization")
     split = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})", model.stem)
-    count = int(split[2]) if split else 1
-    shards = [model.with_name(f"{split[1]}-{i:05}-of-{split[2]}.gguf") for i in range(1, count + 1)]
+    shards = [model]
+    if split:
+        names = (f"{split[1]}-{i:05}-of-{split[2]}.gguf" for i in range(1, int(split[2]) + 1))
+        shards = [model.with_name(x) for x in names]
     path = directory / "digests.json"
     known, stamps = json.loads(path.read_text()) if path.exists() else {}, []
-    for p in shards if split else [model]:
+    for p in shards:
         stamp = [str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns]
         if known.get(stamp[0], [])[:2] != stamp[1:]:
             known[stamp[0]] = [*stamp[1:], digest(p)]
@@ -66,6 +78,7 @@ def target(model, probe: Sequence[str | Path], directory) -> Target:
     path.write_text(json.dumps(known, indent=2))
     version = subprocess.run(["llama-completion", "--version"], capture_output=True, text=True)
     build = next(x for x in (version.stderr + version.stdout).splitlines() if x.startswith("version"))
+    # The recorded names are from before the probe was packaged, so older inventories stay valid.
     code = {f"examples/{Path(p).name}": digest(p) for p in probe}
     return Target("+".join(stamps), kind[1], build + " Metal", fingerprint(code))
 
@@ -144,26 +157,47 @@ def selected(commons, screen, *, rank=0) -> list[Edit]:
     return [push(commons, k, given["fraction"], schedule=when) for k in ids]
 
 
-def export(edits: Sequence[Edit], inputs, *, quiet=None, priority=1.0, penalty=10.0) -> bytes:
+def _block(edit):
+    """The block of an edit that an adapter can express."""
+    site = re.fullmatch(r"linear_attn_out-(\d+)#0", edit.site)
+    if not site or edit.operation != "add" or edit.schedule != always:
+        raise ValueError(f"no adapter form is known for this edit at {edit.site}")
+    return int(site[1])
+
+
+def export(
+    edits: Sequence[Edit], inputs=None, *, quiet=None, priority=1.0, balance=False, penalty=10.0, like=None
+) -> bytes:
     """Compile added pushes at recurrent outputs into one stock LoRA adapter.
 
     inputs maps final_output-N#0, the input of each output projection, to rows from the token
     positions where the push should act. Without quiet, use many ordinary positions, and the
-    push is always on. quiet has the same form and holds rows where it should not act. A higher
-    priority protects them more. The fitted reader only approximates either request, so check
-    it with drive on rows that were not used here, and evaluate the adapter itself.
+    push is always on. quiet has the same form and holds rows where it should not act, or is a
+    list of such sets. A higher priority protects them more. With balance, each set counts as
+    much as the firing rows, however many rows it has. The fitted reader only approximates the
+    request, so check it with drive on rows that were not used here, and evaluate the adapter.
+
+    like is an adapter from an earlier export. Its readers are reused instead of fitting new
+    ones, for another strength, another direction or some of its sites.
     """
-    parts = []
+    if (inputs is None) == (like is None):
+        raise ValueError("give either inputs to fit or an adapter to reuse with like")
+    sets = [] if quiet is None else [quiet] if isinstance(quiet, Mapping) else list(quiet)
+    fitted, parts = read_lora(like)[1] if like is not None else {}, []
     for e in edits:
-        site = re.fullmatch(r"linear_attn_out-(\d+)#0", e.site)
-        if not site or e.operation != "add" or e.schedule != always:
-            raise ValueError(f"no adapter form is known for this edit at {e.site}")
-        name = f"final_output-{site[1]}#0"
-        if quiet is not None and name not in quiet:
-            raise ValueError(f"quiet needs rows for {name}")
-        rows, soft = np.asarray(inputs[name], float), [(quiet[name], priority)] if quiet is not None else []
-        reader = fit_reader(rows, np.ones(len(rows)), soft=soft, penalty=penalty).vector
-        parts.append({f"blk.{site[1]}.ssm_out.weight": (reader[None], e.strength * e.direction[:, None])})
+        block = _block(e)
+        name, weight = f"final_output-{block}#0", f"blk.{block}.ssm_out.weight"
+        if like is not None:
+            if f"{weight}.lora_a" not in fitted:
+                raise ValueError(f"the adapter to reuse has no reader for {e.site}")
+            reader = fitted[f"{weight}.lora_a"]
+        else:
+            if any(name not in x for x in sets):
+                raise ValueError(f"quiet needs rows for {name}")
+            rows = np.asarray(inputs[name], float)
+            soft = [(x[name], priority * (len(rows) / len(x[name]) if balance else 1)) for x in sets]
+            reader = fit_reader(rows, np.ones(len(rows)), soft=soft, penalty=penalty).vector[None]
+        parts.append({weight: (reader, e.strength * e.direction[:, None])})
     return export_composition(*parts)
 
 
@@ -174,6 +208,15 @@ def drive(adapter: bytes, inputs) -> dict[str, np.ndarray]:
         n = re.fullmatch(r"final_output-(\d+)#0", name)[1]
         out[f"linear_attn_out-{n}#0"] = np.asarray(rows) @ factors[f"blk.{n}.ssm_out.weight.lora_a"][0]
     return out
+
+
+@dataclass(frozen=True)
+class Fit:
+    """An adapter, its mean held-out drive by site and region, and how many cases were held out."""
+
+    adapter: bytes
+    drive: dict
+    held: int
 
 
 @dataclass(frozen=True)
@@ -196,21 +239,51 @@ class Runner:
     opens the reply. With continuations, a list of texts, each is scored and the row holds
     logp. Otherwise a greedy reply is generated and the row holds text, tokens and stopped.
     Other keys are labels for the assay and do not affect execution.
+
+    reasoning is the effort in the prompt: off, low, high or xhigh. When it is not off, a generated
+    row holds the thinking apart from text, which is empty if the thinking never ended. limit covers
+    both. A case may supply its thinking, which then comes before its prefix, reply or continuations.
     """
 
-    def __init__(self, session: Session, *, slots=8, length=1024, limit=80):
+    def __init__(self, session: Session, *, slots=8, length=1024, limit=80, reasoning="off"):
+        if reasoning not in EFFORTS:
+            raise ValueError(f"the reasoning effort is one of {', '.join(EFFORTS)}")
         if not 0 < length <= MAX_BATCH or slots < 1 or limit < 1:
             raise ValueError(f"length must be at most {MAX_BATCH}, with positive slots and limit")
         if not session.provenance:
             raise ValueError("the session needs provenance, such as the name of your script")
         self.session, self.lab, self.commons = session, session.meter, session.commons
-        self.slots, self.length, self.limit = slots, length, limit
-        self.settings = dict(code=CODE, slots=slots, length=length, limit=limit)
+        self.slots, self.length, self.limit, self.reasoning = slots, length, limit, reasoning
+        self.settings = dict(code=CODE, slots=slots, length=length, limit=limit, reasoning=reasoning)
 
     def prompt(self, case):
         """Token IDs submitted before the reply, and how many of them belong to the prompt."""
-        ids = self.lab.encode(render(case["turns"], system=case.get("system", "")), special=True)
-        return ids + self._text(case.get("prefix")), len(ids)
+        text = render(case["turns"], system=case.get("system", ""), reasoning=self.reasoning)
+        ids = self.lab.encode(text, special=True)
+        return ids + self._thought(case) + self._text(case.get("prefix")), len(ids)
+
+    def _thought(self, case):
+        """The end of the thinking, for a case that supplies something after it."""
+        if self.reasoning == "off" or not {"thinking", "prefix", "continuations"} & set(case):
+            return []
+        return self._text(case.get("thinking")) + self.lab.encode(CLOSE, special=True)
+
+    def regions(self, *, system=""):
+        """Schedules that divide a one-turn conversation: system, message, opening and reply.
+
+        opening is the template that starts the assistant's turn. A push there reaches the first
+        word of the reply, which a push on the reply cannot. Give the system message of the cases.
+        With reasoning, reply starts with the thinking. Use schedule.after to skip it.
+        """
+        head, rest = render([""], system=system, reasoning=self.reasoning).split("<|im_start|>user")
+        start = "<|im_start|>assistant" + rest.split("<|im_start|>assistant")[1]
+        skip, last = (len(self.lab.encode(t, special=True)) for t in (head, start))
+        return dict(
+            system=positions(("prompt", 0, skip)),
+            message=positions(("prompt", skip, -last)),
+            opening=positions(("prompt", -last, None)),
+            reply=reply_tokens,
+        )
 
     def _text(self, text):
         return self.lab.encode(text) if text else []
@@ -241,7 +314,8 @@ class Runner:
             if len(alternatives) >= self.slots:
                 raise ValueError(f"case {c['id']} needs {len(alternatives) + 1} slots")
             self._fits(c, len(ids) + (max(map(len, alternatives)) if scored[0] else self.limit))
-            inputs.append(dict(ids=ids, prompt_length=boundary, continuations=alternatives))
+            thinks = self.reasoning != "off" and not self._thought(c)
+            inputs.append(dict(ids=ids, prompt_length=boundary, continuations=alternatives, thinks=thinks))
         for e in program.edits:
             if not isinstance(e.schedule, Schedule) and len(e.schedule) != len(cases):
                 raise ValueError("expected one schedule per case")
@@ -344,8 +418,11 @@ class Runner:
         else:
             self.lab.steer([e.probe() for e in program.edits])
             lengths = [x["prompt_length"] for x in inputs]
-            for r in self.lab.generate([x["ids"] for x in inputs], self.limit, prompt_lengths=lengths):
+            said = self.lab.generate([x["ids"] for x in inputs], self.limit, prompt_lengths=lengths)
+            for x, r in zip(inputs, said, strict=True):
                 row = dict(text=r["text"], tokens=r["out"], stopped=r["stopped"])
+                if x["thinks"]:
+                    row["thinking"], _, row["text"] = r["text"].partition(CLOSE)
                 results.append([row, [asdict(e) for e in r.get("exposure", [])]])
         self.lab.steer([])
         return results
@@ -386,25 +463,45 @@ class Runner:
             raise ValueError("saved replies changed")
         return [json.loads(line) for line in data.splitlines()]
 
-    def observe(self, cases, sites, *, where=prompt_last, average=True, split="discovery"):
-        """Unedited activations by site, one row per case, averaged over the positions where selects.
+    def _locate(self, cases, where, average):
+        """Token IDs of each case with its reply, and the chosen positions by region."""
+        self._check(cases)
+        named = isinstance(where, Mapping)
+        regions = dict(where) if named else {"": where}
+        regions = {k: [w] * len(cases) if isinstance(w, Schedule) else list(w) for k, w in regions.items()}
+        if any(len(w) != len(cases) for w in regions.values()):
+            raise ValueError("expected one schedule per case")
+        inputs = []
+        for i, c in enumerate(cases):
+            ids, boundary = self.prompt(dict(c, thinking=c.get("thinking", "")) if c.get("reply") else c)
+            ids = ids + self._text(c.get("reply"))
+            self._fits(c, len(ids))
+            chosen = {k: w[i].positions(boundary, len(ids)) for k, w in regions.items()}
+            for k, found in chosen.items():
+                if not found and (average or not named):
+                    raise ValueError(f"case {c['id']} has no position to observe {k}".rstrip())
+            inputs.append((ids, chosen))
+        for k in regions:
+            if not any(chosen[k] for _, chosen in inputs):
+                raise ValueError(f"no case has a position in {k}")
+        return inputs, list(regions)
+
+    def observe(
+        self, cases, sites, *, where=prompt_last, average=True, split="discovery", adapters=(), save=True
+    ):
+        """Activations by site, one row per case, averaged over the positions where selects.
 
         where is one Schedule, or a list with one per case. A case may add a reply, which follows
         its prompt. The rows can go straight to contrast. average=False keeps a row for every
         position, in case order, as export needs.
+
+        where can also map region names to schedules. The result then holds rows by region and
+        site, read in one pass per case. Without averaging, a region may be empty in some cases.
+        The model is unedited unless adapters are given. save=False logs the cost without the rows,
+        which can take gigabytes, so asking for them again runs the model again.
         """
-        cases, sites = list(cases), list(sites)
-        self._check(cases)
-        where = [where] * len(cases) if isinstance(where, Schedule) else where
-        inputs = []
-        for c, selects in zip(cases, where, strict=True):
-            ids, boundary = self.prompt(c)
-            ids = ids + self._text(c.get("reply"))
-            self._fits(c, len(ids))
-            chosen = selects.positions(boundary, len(ids))
-            if not chosen:
-                raise ValueError(f"case {c['id']} has no position to observe")
-            inputs.append((ids, chosen))
+        cases, sites, named = list(cases), list(sites), isinstance(where, Mapping)
+        inputs, regions = self._locate(cases, where, average)
         request = dict(
             operation="observe",
             code=CODE,
@@ -414,25 +511,146 @@ class Runner:
             average=average,
             execution=dict(slots=self.slots, length=self.length),
         )
+        if adapters:
+            request["adapters"] = [digest(p) for p in adapters]
 
         def capture():
-            self._open()
+            self._open(adapters)
             self.lab.want(sites)
-            kept = {k: [] for k in sites}
+            kept = {(k, site): [] for k in regions for site in sites}
             for ids, chosen in inputs:
                 rows = self.lab.trace(ids)
-                for k in sites:
-                    if k not in rows:
-                        raise ValueError(f"the model has no tensor {k}")
-                    x = rows[k].reshape(len(ids), -1)[chosen]
-                    kept[k].append(x.mean(0) if average else x)
+                for site in sites:
+                    if site not in rows:
+                        raise ValueError(f"the model has no tensor {site}")
+                    for k in regions:
+                        x = rows[site].reshape(len(ids), -1)[chosen[k]]
+                        kept[k, site].append(x.mean(0) if average else x)
             self.lab.want([])
-            return {k: (np.stack if average else np.vstack)(v) for k, v in kept.items()}
+            join = np.stack if average else np.vstack
+            return {f"{k}/{site}" if named else site: join(v) for (k, site), v in kept.items()}
+
+        def arranged(d):
+            if named:
+                return {k: {site: d[f"{k}/{site}"] for site in sites} for k in regions}
+            return {k: d[k] for k in sites}
 
         known = self.commons.reuse(request)
         if known is None:
             arrays, cost = self.session.measure("observe", capture)
-            result = dict(sites=sites, positions=[len(chosen) for _, chosen in inputs])
+            counts = {k: [len(chosen[k]) for _, chosen in inputs] for k in regions}
+            result = dict(sites=sites, positions=counts if named else counts[""])
+            if not save:
+                self._log(dict(request, saved=False), cost, len(cases), result)
+                return arranged(arrays)
             known = self._log(request, cost, len(cases), result, arrays)
         with self.commons.record_arrays(known) as d:
-            return {k: d[k] for k in sites}
+            return arranged(d)
+
+    def fit(
+        self,
+        edits,
+        cases,
+        where,
+        *,
+        on,
+        hold=5,
+        by="id",
+        priority=1.0,
+        penalty=10.0,
+        split="discovery",
+        save=False,
+    ):
+        """Compile added pushes with a detector that is checked on cases left out of its fit.
+
+        where maps region names to schedules, as in observe. The push acts in the regions named in
+        on and stays quiet in the others, which each count as much as the firing rows. Tokens in no
+        region train neither side. Every hold-th case is left out for the check. Cases that share a
+        value of by are left out together. The returned adapter is then fitted again on all of them,
+        and scaled so that the first region in on had a mean drive of 1 in the check.
+
+        Raw rows are not saved unless save is True. The fitted readers always are, so an identical
+        fit needs no model time. lab.export(edits, like=fit.adapter) reuses them, with their scale.
+        """
+        edits, cases, on = list(edits), list(cases), list(on)
+        if not on or set(on) - set(where):
+            raise ValueError(f"on needs the names of regions in where, not {on}")
+        if type(hold) is not int or hold < 2:
+            raise ValueError("hold must be at least 2, to leave cases on both sides")
+        levels = list(dict.fromkeys(str(c[by]) for c in cases))
+        out = set(levels[::hold])
+        parts = [[i for i, c in enumerate(cases) if (str(c[by]) in out) == held] for held in (False, True)]
+        plans = []
+        for part in parts:
+            use = {k: w if isinstance(w, Schedule) else [w[i] for i in part] for k, w in where.items()}
+            plans.append(([cases[i] for i in part], use))
+        located = [self._locate(use, w, False)[0] for use, w in plans]
+        blocks = [_block(e) for e in edits]
+        names = [f"final_output-{n}#0" for n in blocks]
+        request = dict(
+            operation="fit",
+            code=CODE,
+            split=split,
+            inputs=fingerprint(located),
+            sites=names,
+            on=on,
+            settings=[priority, penalty],
+        )
+        known = self.commons.reuse(request)
+        if known is None:
+            train, held = (
+                self.observe(use, names, where=w, average=False, split=split, save=save) for use, w in plans
+            )
+            readers, checked = {}, {}
+            for e, name in zip(edits, names, strict=True):
+
+                def solve(rows, e=e, name=name):
+                    quiet = [{name: x[name]} for k, x in rows.items() if k not in on]
+                    fire = {name: np.vstack([rows[k][name] for k in on])}
+                    options = dict(priority=priority, balance=True, penalty=penalty)
+                    return export([e], fire, quiet=quiet, **options)
+
+                first = solve(train)
+                seen = {k: float(drive(first, {name: x[name]})[e.site].mean()) for k, x in held.items()}
+                if seen[on[0]] < 0.1:
+                    raise ValueError(f"the detector at {e.site} does not fire on held-out {on[0]} rows")
+                both = {k: {name: np.vstack([x[name], held[k][name]])} for k, x in train.items()}
+                [reader] = [v for k, v in read_lora(solve(both))[1].items() if k.endswith(".lora_a")]
+                readers[name] = reader / seen[on[0]]
+                checked[e.site] = {k: v / seen[on[0]] for k, v in seen.items()}
+            known = self.commons.log(
+                Evidence(
+                    kind="synthesis",
+                    status="observational",
+                    subject=dict(specification=self.session.specification.name, operation="fit"),
+                    conditions=dict(split=split, cases=len(cases), held=len(parts[1])),
+                    result=dict(drive=checked),
+                    provenance=self.session.provenance,
+                    limitations=["The check covers the detector. Evaluate the adapter's behavior apart."],
+                    request=request,
+                ),
+                arrays=readers,
+            )
+            self.commons.save()
+        record = self.commons.records[known]
+        with self.commons.record_arrays(known) as d:
+            adapter = export_composition(
+                *(
+                    {f"blk.{n}.ssm_out.weight": (d[name], e.strength * e.direction[:, None])}
+                    for n, name, e in zip(blocks, names, edits, strict=True)
+                )
+            )
+        return Fit(adapter, record.result["drive"], record.conditions["held"])
+
+    def drive(self, adapter, cases, *, where=reply_tokens, split="discovery", save=False):
+        """Mean drive by site while the adapter itself runs, where 1 is the full push.
+
+        An early edit changes what later readers see, so this can differ from drive on native rows.
+        """
+        data = Path(adapter).read_bytes()
+        blocks = [re.fullmatch(r"blk\.(\d+)\.ssm_out\.weight\.lora_a", k) for k in read_lora(data)[1]]
+        names = [f"final_output-{m[1]}#0" for m in blocks if m]
+        rows = self.observe(
+            cases, names, where=where, average=False, split=split, adapters=[adapter], save=save
+        )
+        return {k: float(v.mean()) for k, v in drive(data, rows).items()}

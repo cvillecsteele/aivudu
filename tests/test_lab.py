@@ -8,6 +8,7 @@ import pytest
 
 from aivudu import discovery, lab
 from aivudu import schedule as when
+from aivudu.gguf import read_lora
 from aivudu.lab import Edit, Intervention, Runner
 from aivudu.resources import ResourceMap, Target
 from aivudu.schedule import Schedule, expose
@@ -552,7 +553,6 @@ def test_control_labels_are_balanced_and_recorded(tmp_path):
 
 
 def test_a_screened_result_becomes_an_adapter_without_copied_values(tmp_path):
-    from aivudu.gguf import read_lora
 
     _, s, run = start(tmp_path)
     rng = np.random.default_rng(0)
@@ -696,3 +696,232 @@ def test_an_adapter_can_stay_quiet_where_it_is_told_to():
     assert always[site].mean() > 0.8 and on.mean() > 0.8 and abs(off).mean() < 0.2
     with pytest.raises(ValueError, match="quiet"):
         lab.export([edit], {name: fire}, quiet={})
+
+
+def test_each_quiet_set_can_count_as_much_as_the_firing_rows():
+    rng, name = np.random.default_rng(0), "final_output-3#0"
+    fire, few, many = (rng.normal(size=(n, 6)) + 4 * np.eye(6)[i] for i, n in enumerate((40, 5, 400)))
+    edit = Edit("linear_attn_out-3#0", AXIS, 2.0)
+    sets = [{name: few}, {name: many}]
+    even = lab.export([edit], {name: fire}, quiet=sets, balance=True)
+    # The same request by hand, with every set scaled to the weight of the firing rows.
+    scaled = np.vstack([np.sqrt(len(fire) / len(x)) * x for x in (few, many)])
+    byhand = lab.export([edit], {name: fire}, quiet={name: scaled})
+    a, b = (lab.drive(x, {name: fire})[edit.site] for x in (even, byhand))
+    np.testing.assert_allclose(a, b, atol=1e-5)
+    pooled = lab.export([edit], {name: fire}, quiet={name: np.vstack([few, many])})
+    apart = lab.export([edit], {name: fire}, quiet=sets)
+    assert pooled == apart
+
+
+def test_a_fitted_detector_is_reused_for_other_strengths_directions_and_sites():
+    rng, names = np.random.default_rng(0), ["final_output-3#0", "final_output-5#0"]
+    inputs = {n: rng.normal(size=(40, 6)) + 2 for n in names}
+    edits = [Edit(f"linear_attn_out-{n}#0", AXIS, 1.0) for n in (3, 5)]
+    fitted = lab.export(edits, inputs)
+    stronger = [replace(e, strength=2.5) for e in edits]
+    assert lab.export(stronger, like=fitted) == lab.export(stronger, inputs)
+    turned = [replace(edits[1], direction=np.eye(4)[2])]
+    assert lab.export(turned, like=fitted) == lab.export(turned, inputs)
+    with pytest.raises(ValueError, match="linear_attn_out-7"):
+        lab.export([Edit("linear_attn_out-7#0", AXIS, 1.0)], like=fitted)
+    for bad in (dict(), dict(inputs=inputs, like=fitted)):
+        with pytest.raises(ValueError, match="either"):
+            lab.export(edits, **bad)
+
+
+def test_several_regions_are_read_in_one_pass_per_case(tmp_path):
+    plant, _, run = start(tmp_path)
+    cases = [dict(c, reply="ok!") for c in CASES]
+    where = dict(last=when.prompt_last, reply=when.reply, late=[when.after(1), when.never, when.never])
+    found = run.observe(cases, ["a#0"], where=where, average=False)
+    assert plant.passes == 3
+    for k in ("last", "reply"):
+        alone = run.observe(cases, ["a#0"], where=where[k], average=False)
+        assert np.array_equal(found[k]["a#0"], alone["a#0"])
+    assert found["late"]["a#0"][:, 1].tolist() == list(b"k!")
+    spent = plant.passes
+    assert np.array_equal(
+        run.observe(cases, ["a#0"], where=where, average=False)["late"]["a#0"], found["late"]["a#0"]
+    )
+    assert plant.passes == spent
+    with pytest.raises(ValueError, match="late"):
+        run.observe(cases, ["a#0"], where=dict(where, late=when.never), average=False)
+    with pytest.raises(ValueError, match="position"):
+        run.observe(cases, ["a#0"], where=where)
+
+
+def test_named_regions_divide_a_whole_conversation(tmp_path):
+    _, _, run = start(tmp_path)
+    for system in ("", "Be brief."):
+        ids, length = run.prompt(dict(id="a", turns=["hi"], system=system))
+        total, text = length + 3, bytes(ids).decode()
+        found = {k: v.positions(length, total) for k, v in run.regions(system=system).items()}
+        assert sorted(sum(found.values(), [])) == list(range(total))
+        said = {k: "".join(text[p] for p in v if p < length) for k, v in found.items()}
+        assert said["message"] == "<|im_start|>user\nhi<|im_end|>\n"
+        assert said["opening"] == "<|im_start|>assistant\n<think></think>" and said["reply"] == ""
+
+
+def test_observation_can_run_under_an_adapter(tmp_path):
+    plant, _, run = start(tmp_path / "commons")
+    path = tmp_path / "a.gguf"
+    path.write_bytes(b"one")
+    run.observe(CASES, ["a#0"])
+    run.observe(CASES, ["a#0"], adapters=[path])
+    assert plant.passes == 6 and plant.contexts[-1]["adapter"] == [path]
+    run.observe(CASES, ["a#0"], adapters=[path])
+    assert plant.passes == 6
+
+
+def test_a_prompt_only_arm_is_paired_when_the_varied_key_is_named(tmp_path):
+    _, s, run = start(tmp_path)
+    base, prompted = run(None, CASES), run(None, [dict(c, system="Say ON.") for c in CASES])
+    with pytest.raises(ValueError, match="vary"):
+        s.evaluate(prompted, switched, baseline=base)
+    r = s.commons.records[s.evaluate(prompted, switched, baseline=base, vary=("system",))]
+    assert r.result["counts"]["paired"] == 3 and r.conditions["varied"] == ["system"]
+    other = run(None, [dict(c, system="Say ON.", turns=["x" + c["turns"][0]]) for c in CASES])
+    with pytest.raises(ValueError, match="same cases"):
+        s.evaluate(other, switched, baseline=base, vary=("system",))
+
+
+def test_drive_is_read_while_the_adapter_runs(tmp_path):
+    plant, _, run = start(tmp_path / "commons")
+    name, site = "final_output-3#0", "linear_attn_out-3#0"
+    path = tmp_path / "a.gguf"
+    path.write_bytes(lab.export([Edit(site, AXIS, 1.0)], {name: np.array([[1.0, 100.0], [2.0, 100.0]])}))
+    cases = [dict(c, reply="ok!") for c in CASES]
+    rows = run.observe(cases, [name], where=when.reply, average=False)
+    wanted = lab.drive(path.read_bytes(), rows)[site].mean()
+    assert run.drive(path, cases) == {site: pytest.approx(wanted)}
+    assert plant.contexts[-1]["adapter"] == [path]
+
+
+# Raw rows, reasoning and detectors
+
+
+def test_raw_rows_can_be_used_without_saving_them(tmp_path):
+    plant, s, run = start(tmp_path)
+    kept = run.observe(CASES, ["a#0"], average=False, save=False)
+    assert not list(tmp_path.glob("*.npz")) and s.commons.costs()["observe"]["passes"] == 3
+    again = run.observe(CASES, ["a#0"], average=False)
+    assert plant.passes == 6 and np.array_equal(kept["a#0"], again["a#0"]) and list(tmp_path.glob("*.npz"))
+    run.observe(CASES, ["a#0"], average=False, save=False)
+    assert plant.passes == 6  # Saved rows are still read back
+
+
+def test_reasoning_is_part_of_the_prompt_and_of_the_run(tmp_path):
+    _, _, off = start(tmp_path)
+    _, _, low = start(tmp_path, reasoning="low")
+    ids, length = low.prompt(CASES[0])
+    text = bytes(ids).decode()
+    assert "Reasoning effort is set to low." in text and text.endswith("<|im_start|>assistant\n<think>")
+    assert length == len(ids) and lab.render(["a"]) == lab.render(["a"], reasoning="off")
+    assert not (off(None, CASES).reused or low(None, CASES).reused)
+    for bad in (lambda: start(tmp_path, reasoning="medium"), lambda: lab.render(["a"], reasoning="on")):
+        with pytest.raises(ValueError, match="xhigh"):
+            bad()
+
+
+def test_thinking_is_kept_apart_from_the_reply(tmp_path):
+    plant, _, run = start(tmp_path, reasoning="low")
+    said = iter(["hm, 2 + 2</think>4", "never finished", "</think>5"])
+    plant.generate = lambda prompts, limit, **k: [
+        dict(out=[1], stopped=True, text=next(said)) for _ in prompts
+    ]
+    rows = run(None, CASES).rows
+    assert [(r["thinking"], r["text"]) for r in rows] == [
+        ("hm, 2 + 2", "4"),
+        ("never finished", ""),
+        ("", "5"),
+    ]
+
+
+def test_a_given_reply_follows_its_thinking(tmp_path):
+    _, _, run = start(tmp_path, reasoning="low")
+    case = dict(id="a", turns=["hi"], thinking="hm", reply="ok!")
+    rows = run.observe([case], ["a#0"], where=when.reply, average=False)["a#0"]
+    assert bytes(rows[:, 1].astype(int).tolist()).decode() == "hm</think>ok!"
+    opening = run.regions()["opening"]
+    ids, length = run.prompt(dict(id="a", turns=["hi"]))
+    assert (
+        bytes(ids[p] for p in opening.positions(length, length)).decode() == "<|im_start|>assistant\n<think>"
+    )
+    # A supplied start of the reply, or texts to score, also come after the thinking.
+    for extra in (dict(prefix="Sure"), dict(continuations=["a"])):
+        ids, length = run.prompt(dict(id="a", turns=["hi"], **extra))
+        assert bytes(ids[length:]).decode() == "</think>" + extra.get("prefix", "")
+
+
+class Regions(Plant):
+    """Every token of the prompt, reply or a guarded reply points along its own axis, with some noise."""
+
+    def trace(self, ids):
+        self.passes += 1
+        text = bytes(ids).decode()
+        start = text.rindex("</think>") + len("</think>")
+        axis = np.array([0 if i < start else 2 if "guard" in text else 1 for i in range(len(ids))])
+        rows = np.random.default_rng(len(ids)).normal(size=(len(ids), 8)) + 6 * np.eye(8)[axis]
+        return {k: rows.astype("f4").reshape(-1) for k in self.wanted}
+
+
+def fitting(tmp_path, count=20, on=("reply",), **options):
+    _, session, run = start(tmp_path)
+    run.lab = session.meter = plant = Regions()
+    talk = [dict(id=f"t{i}", turns=[f"talk {i}"], reply="yes " * (1 + i % 3)) for i in range(count)]
+    guard = [dict(id=f"g{i}", turns=[f"guard {i}"], reply="copied") for i in range(count)]
+    at = run.regions()
+    where = dict(
+        reply=[at["reply"]] * count + [when.never] * count,
+        prompt=at["message"],
+        guard=[when.never] * count + [at["reply"]] * count,
+    )
+    edits = [Edit("linear_attn_out-3#0", AXIS, 2.0)]
+    return plant, session, edits, run.fit(edits, talk + guard, where, on=on, **options)
+
+
+def test_a_detector_is_checked_on_cases_left_out_of_the_fit(tmp_path):
+    plant, s, edits, found = fitting(tmp_path)
+    [drive] = found.drive.values()
+    assert drive["reply"] == pytest.approx(1) and max(abs(drive[k]) for k in ("prompt", "guard")) < 0.1
+    assert found.held == 8 and plant.passes == 40  # Every fifth of 40 cases, one pass each
+    assert not [p for p in tmp_path.glob("*.npz") if p.stat().st_size > 20_000]
+    # Other strengths reuse the detector, with its scale.
+    double = lab.export([replace(edits[0], strength=4.0)], like=found.adapter)
+    a, b = (read_lora(x)[1]["blk.3.ssm_out.weight.lora_b"] for x in (found.adapter, double))
+    assert np.allclose(2 * a, b)
+    [(_, r)] = s.commons.find(subject=dict(operation="fit"))
+    assert r.result["drive"] == found.drive
+
+
+def test_a_fit_is_reused_without_the_model(tmp_path):
+    first = fitting(tmp_path)
+    plant, *_, again = fitting(tmp_path)
+    assert plant.passes == 0 and again.adapter == first[-1].adapter and again.drive == first[-1].drive
+
+
+def test_related_cases_are_held_out_together(tmp_path, monkeypatch):
+    seen = []
+    original = Runner.observe
+    monkeypatch.setattr(
+        Runner, "observe", lambda self, cases, *a, **k: seen.append(cases) or original(self, cases, *a, **k)
+    )
+    _, session, run = start(tmp_path)
+    run.lab = session.meter = Regions()
+    cases = [
+        dict(id=f"{i}-{j}", pair=i, turns=[f"talk {i} {j}"], reply="yes") for i in range(10) for j in "ab"
+    ]
+    at = run.regions()
+    edits = [Edit("linear_attn_out-3#0", AXIS, 2.0)]
+    run.fit(edits, cases, dict(reply=at["reply"], prompt=at["message"]), on=["reply"], by="pair")
+    train, held = ({c["pair"] for c in x} for x in seen)
+    assert held == {0, 5} and not train & held
+
+
+def test_a_fit_that_cannot_be_checked_is_refused(tmp_path):
+    for bad, message in ((dict(on=["speech"]), "speech"), (dict(on=[]), "region"), (dict(hold=1), "hold")):
+        with pytest.raises(ValueError, match=message):
+            fitting(tmp_path, **bad)
+    with pytest.raises(ValueError, match="guard"):
+        fitting(tmp_path, count=2)  # No guarded case is held out

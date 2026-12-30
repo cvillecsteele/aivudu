@@ -100,7 +100,7 @@ def test_a_missed_or_extra_push_fails(runs):
 @pytest.fixture
 def lab(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "examples"))
-    from discovery_probe import Lab
+    from aivudu.probe import Lab
 
     def make(*replies):
         out = io.BytesIO(b"ready\n" + "".join(r + "\n" for r in replies).encode())

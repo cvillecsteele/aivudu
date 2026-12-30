@@ -1,4 +1,4 @@
-"""When an intervention acts, in tokens being processed.
+"""Choose when a push acts: on the prompt, the reply, after some tokens or in a window.
 
 Processing token i can change the prediction of token i + 1 and later. Prompt
 and reply tokens are each numbered from zero, so the last prompt token predicts

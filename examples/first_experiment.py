@@ -10,10 +10,10 @@ from pathlib import Path
 
 import numpy as np
 from discovery_cases import count, model
-from discovery_probe import open_lab
 
 from aivudu import discovery, lab, schedule
 from aivudu.lab import Edit, Intervention, Runner
+from aivudu.probe import open_lab
 from aivudu.resources import ResourceMap
 
 HERE = Path(__file__).parent
@@ -55,7 +55,7 @@ spec = discovery.Specification(
 
 def commons_at(folder):
     """Evidence for this model, runtime and probe, continued if the folder already holds some."""
-    target = lab.target(model, [HERE / f"discovery_probe.{x}" for x in ("cpp", "py")], folder)
+    target = lab.target(model, directory=folder)
     exists = (folder / "inventory.json").exists()
     return ResourceMap.load(folder, target=target) if exists else ResourceMap(target, folder)
 

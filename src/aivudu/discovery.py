@@ -108,6 +108,26 @@ def wilson(k, n, z=1.96):
     return [max(0.0, (mid - half) / d), min(1.0, (mid + half) / d)]
 
 
+def case_key(case):
+    """Identity of what a case shows the model, whatever its labels."""
+    return fingerprint({k: case.get(k) for k in ("turns", "system", "prefix", "continuations")})
+
+
+def _finding(loss, beyond, relief, margin):
+    """Name what a removal showed, from 95% intervals. relief is None without protected cases."""
+    steady = relief is None or relief[0] > -margin
+    if loss[1] < margin and steady:
+        falls = relief is not None and relief[0] > 0 and sum(relief) / 2 > margin
+        return "harmful" if falls else "removable"
+    if loss[1] < margin and relief[1] < 0:
+        return "protective"
+    if loss[0] > 0 and beyond[0] > 0:
+        return "needed"
+    if loss[0] > 0 and beyond[1] < margin:
+        return "dose"
+    return "unresolved"
+
+
 def held_out_scores(x, labels, groups):
     """Project each group on a mean-difference direction fitted without that group."""
     x, y, g = np.asarray(x, float), np.asarray(labels, bool), np.asarray(groups)
@@ -262,15 +282,20 @@ class Session:
             request=request,
         )
 
-    def evaluate(self, run, assay, *, baseline=None, by=("id",), draws=10000, seed=0):
+    def evaluate(self, run, assay, *, baseline=None, by=("id",), vary=(), draws=10000, seed=0):
         """Score one run with an assay, and pair each case with the same case in a baseline run.
 
         run and baseline come from aivudu.lab.Runner. Scoring reads their saved rows and calls
         no model. by names the case keys to resample for the interval, one for each source of
         variation. A difference here has no control direction, so it is never logged as causal.
+        vary names case keys that may differ from the baseline, such as system for a prompt-only arm.
         """
-        if baseline is not None and baseline.cases != run.cases:
-            raise ValueError("a baseline needs the same cases")
+
+        def fixed(r):
+            return [{k: v for k, v in c.items() if k not in vary} for c in r.cases]
+
+        if baseline is not None and fixed(baseline) != fixed(run):
+            raise ValueError("a baseline needs the same cases. Name keys that differ on purpose in vary")
         if baseline is not None and baseline.split != run.split:
             raise ValueError("a baseline needs the same split")
         for k in by:
@@ -326,7 +351,9 @@ class Session:
             kind="response" if run.intervention else "baseline",
             status="observational" if enough else "inconclusive",
             subject=dict(operation="evaluate", assay=assay.name, version=assay.version),
-            conditions=dict(split=run.split, cases=len(run.cases)),
+            conditions=dict(
+                split=run.split, cases=len(run.cases), **(dict(varied=list(vary)) if vary else {})
+            ),
             intervention=run.intervention,
             result=result,
             uncertainty=dict(interval=interval, by=list(by)),
@@ -717,6 +744,161 @@ class Session:
                 "Exploratory. The rate of false selections was not measured.",
             ],
             parents=tested,
+        )
+
+    def spend(self, cases, reason):
+        """Mark cases whose results have informed the design. They stay usable, but never as final cases."""
+        if not reason:
+            raise ValueError("say why the cases are spent")
+        used = self.commons.installations.setdefault("cases", {})
+        used.update({case_key(c): dict(spent=reason) for c in cases})
+
+    def claim(self, cases, owner):
+        """Reserve fresh cases for one final test. The same owner may repeat it, and nothing else may."""
+        used = self.commons.installations.setdefault("cases", {})
+        for c in cases:
+            before = used.get(case_key(c), dict(owner=owner))
+            if before != dict(owner=owner):
+                reason = before.get("spent", "already used for another final test")
+                raise ValueError(f"a final test needs fresh cases, and {c['id']} is not: {reason}")
+        used.update({case_key(c): dict(owner=owner) for c in cases})
+
+    def prune(
+        self,
+        parts,
+        build,
+        *,
+        run,
+        target,
+        assay,
+        split,
+        margin,
+        protected=(),
+        remove=None,
+        alone=False,
+        confirms=None,
+        by=("id",),
+        least=10,
+        size=lambda edit: abs(edit.strength),
+        draws=10000,
+        seed=0,
+    ):
+        """Take parts out of a working edit and measure what each removal loses. Experimental.
+
+        parts maps names to lists of edits, grouped by the caller. build(kept, scale) returns the
+        Intervention with those edits at that share of their strength. remove lists the part names,
+        or tuples of names, to take out. By default each part is removed once.
+
+        Every removal is compared with the full edit scaled down to the same total push, since less
+        push does less. margin is the largest loss that does not matter, in the assay's unit, and
+        must be set before the run. The findings rest on paired 95% intervals:
+
+        needed: the effect falls, by more than the smaller dose explains
+        dose: the effect falls, and the smaller dose explains it
+        removable: the loss is within the margin, and so is any added protected damage
+        harmful: removable, and protected damage falls by more than the margin
+        protective: the effect stays, but protected damage grows
+        unresolved: anything else, or fewer than least levels of a by factor
+
+        Two parts that can each go may not both go. Test the final edit with remove=[("a", "b")],
+        confirms=<this record> and fresh cases.
+        """
+        target, protected = list(target), list(protected)
+        names = [(x,) if isinstance(x, str) else tuple(x) for x in (parts if remove is None else remove)]
+        if not (target and names and margin > 0 and math.isfinite(margin)):
+            raise ValueError("target cases, a removal and a positive margin required")
+        if any(not set(x) < set(parts) or not x for x in names):
+            raise ValueError("each removal must name some of the parts and leave at least one")
+        if confirms is not None:
+            self.claim(target + protected, fingerprint([confirms, names]))
+        else:
+            self.spend(target + protected, "used to prune an edit")
+        sign = 1 if assay.better == "higher" else -1
+        total = sum(size(e) for group in parts.values() for e in group)
+
+        def score(program, cases):
+            result = run(program, cases, split=split)
+            reached = [any(e.testable for e in seen) for seen in result.exposures if seen]
+            if reached and not any(reached):
+                raise ValueError("not testable, because no push could reach a scored token")
+            values = [assay(c, row) for c, row in zip(cases, result.rows, strict=True)]
+            if None in values:
+                raise ValueError(f"{assay.name} needs a value for every case")
+            return result.id, sign * np.array(values)
+
+        base = score(None, target)
+        kept = score(None, protected) if protected else None
+
+        def arm(chosen, scale=1.0):
+            program = build([e for k in parts if k in chosen for e in parts[k]], scale)
+            ids, effect = score(program, target)
+            if not protected:
+                return [ids], effect - base[1], None
+            other, values = score(program, protected)
+            return [ids, other], effect - base[1], np.abs(values - kept[1])
+
+        def paired(change, cases):
+            factors = [[c[k] for c in cases] for k in by]
+            enough = min(len(set(map(str, f))) for f in factors) >= least
+            interval = paired_interval(change, factors, draws=draws, seed=seed) if enough else None
+            return dict(mean=float(change.mean()), interval=interval)
+
+        full = arm(parts)
+        effect = paired(full[1], target)
+        works = effect["interval"] is not None and effect["interval"][0] > 0
+        found, logged = {}, []
+        for x in names:
+            rest = [k for k in parts if k not in x]
+            scale = sum(size(e) for k in rest for e in parts[k]) / total
+            without, dose = arm(rest), arm(parts, scale)
+            row = dict(
+                scale=scale,
+                loss=paired(full[1] - without[1], target),
+                beyond_dose=paired(dose[1] - without[1], target),
+                relief=paired(full[2] - without[2], protected) if protected else None,
+            )
+            intervals = [v["interval"] for v in (row["loss"], row["beyond_dose"], row["relief"]) if v]
+            if None in intervals:
+                row |= dict(finding="unresolved", reason=f"fewer than {least} independent cases")
+            elif not works:
+                row |= dict(finding="unresolved", reason="the full edit has no effect that could be lost")
+            else:
+                row["finding"] = _finding(*(intervals if protected else [*intervals, None]), margin)
+            found[" + ".join(x)] = row
+            status = dict(needed="causal", unresolved="inconclusive").get(row["finding"], "observational")
+            logged.append(
+                self._log(
+                    kind="response",
+                    status=status,
+                    subject=dict(operation="removal", removed=sorted(x), kept=sorted(rest)),
+                    conditions=dict(split=split, cases=len(target), protected=len(protected)),
+                    intervention=dict(removed=sorted(x), scale=scale),
+                    controls=dict(same_dose=row["beyond_dose"]),
+                    result=row,
+                    parents=[*full[0], *without[0], *dose[0]],
+                )
+            )
+        singles = {k: paired(arm([k])[1], target) for k in parts} if alone else {}
+        return self._log(
+            kind="intervention",
+            status="observational" if works else "inconclusive",
+            subject=dict(operation="prune", parts=list(parts)),
+            conditions=dict(split=split, cases=len(target), protected=len(protected)),
+            intervention=dict(parts={k: len(v) for k, v in parts.items()}),
+            controls=dict(dose="the full edit scaled to the same total push"),
+            result=dict(
+                margin=margin,
+                unit=assay.unit,
+                effect=effect,
+                damage=paired(full[2], protected) if protected else None,
+                removals=found,
+                alone=singles,
+            ),
+            limitations=[
+                "Several removals share these cases, so some may look removable by chance.",
+                "Parts that can go one at a time may not go together.",
+            ],
+            parents=logged + ([confirms] if confirms is not None else []),
         )
 
     def assess(self, metrics):

@@ -11,11 +11,11 @@ from pathlib import Path
 
 import numpy as np
 from discovery_cases import contexts, model
-from discovery_probe import open_lab
 from first_experiment import CASES, commons_at, margin, spec
 
 from aivudu import discovery, lab, schedule
 from aivudu.lab import Edit, Intervention, Runner
+from aivudu.probe import open_lab
 
 
 def cases(split):
