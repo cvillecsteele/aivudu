@@ -360,3 +360,184 @@ def test_compare_requires_identical_observation_plan(runner):
             changed.differences(base)
         with pytest.raises(ValueError, match="same component observations"):
             runner.session.evaluate(changed.run, assay, baseline=base.run)
+
+
+def test_aligned_positions_and_lineage(runner):
+    a = dict(CASE, id="a", turns=["longer test"])
+    b = dict(CASE, id="b")
+    with runner.align(a, b, anchor="test", watch=[24], offsets=[1, 0]) as pair:
+        align = pair.alignment
+        assert align.source == align.recipient + 7
+        assert align.length == align.reply + 2
+        assert align.positions(1) == (pair.source.position + 1, pair.base.position + 1)
+        assert runner.commons.records[pair.id].parents == [pair.source.run.id, pair.base.run.id]
+        site = c.head(24, 5)
+        arm = pair.transfer(site)
+        assert list(arm.events) == [(pair.base.position + i, site) for i in (0, 1)]
+        assert pair.id in runner.commons.records[arm.run.id].parents
+        with pytest.raises(ValueError, match="same aligned"):
+            pair.branch(events={1: {site: pair.source.donor(site)}})
+        with pytest.raises(ValueError, match="watch"):
+            pair.branch(events={2: {site: 0}})
+        with pytest.raises(ValueError, match="route requires"):
+            pair.branch(events={0: {c.route(24): 0}})
+        with pytest.raises(ValueError, match="weights"):
+            pair.reroute(24, weights="unspecified")
+        donor = pair.source.route_donor(24, weights="recipient")
+        with pytest.raises(ValueError, match="selection"):
+            pair.branch(events={0: {c.route(24): replace(donor, data=bytes(32))}})
+    with pytest.raises(RuntimeError, match="closed"):
+        pair.branch()
+    with runner.align(a, b, anchor=(schedule.window(0, 1), schedule.window(0, 1))) as pair:
+        assert pair.alignment.reply == 0 and pair.alignment.length == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(anchor="absent"),
+        dict(anchor=schedule.reply),
+        dict(anchor="t"),
+        dict(anchor="test", offsets=[-1]),
+        dict(anchor="test", offsets=[1, 1]),
+        dict(anchor="test", offsets=[True]),
+        dict(anchor="test", watch=[39]),
+        dict(anchor="test", watch=range(39)),
+        dict(anchor="test", max_bytes=0),
+        dict(anchor="test", states=[c.state(24, 5)], mode="full"),
+    ],
+)
+def test_invalid_alignment(runner, options):
+    with pytest.raises(ValueError), runner.align(CASE, CASE, **options):
+        pytest.fail()
+    assert not runner.lab.live and not runner.lab.passes
+
+
+def test_exact_suffix_and_boundary(runner, monkeypatch):
+    with (
+        pytest.raises(ValueError, match="suffix token IDs"),
+        runner.align(CASE, dict(CASE, prefix="xz"), anchor="test"),
+    ):
+        pytest.fail()
+
+    def prompt(case):
+        return [1, 2, 3], case["boundary"]
+
+    monkeypatch.setattr(runner, "prompt", prompt)
+    with (
+        pytest.raises(ValueError, match="reply boundaries"),
+        runner.align(dict(boundary=1), dict(boundary=2), anchor=schedule.pulse("prompt", 0, 1)),
+    ):
+        pytest.fail()
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: c.state(3, 4),
+        lambda: c.state(40, 0),
+        lambda: c.state(24, 32),
+        lambda: c.state(24, 1, -1),
+        lambda: c.state(24, 1, key=32),
+        lambda: c.state(24, 1, 1, 128),
+        lambda: c.convolution(24, 8192),
+        lambda: c.convolution(24, 1, 3),
+    ],
+)
+def test_invalid_memory(make):
+    with pytest.raises(ValueError):
+        make()
+
+
+def test_memory_integrity(runner, monkeypatch):
+    matrix, row, point = c.state(24, 5), c.state(24, 5, 1), c.state(24, 5, 1, 2)
+    assert point.start == row.start + 2 == matrix.start + 130
+    channel = c.convolution(24, 7)
+    original = runner.lab._branch
+
+    def fake(ids, cut, mode, plan, limit, memory, timeline):
+        data, result = original(ids, cut, mode, plan, limit)
+        value = 1 if b"given" in bytes(ids) else 2
+        data["state-24"] = np.full(524288, value, dtype="f4")
+        data["end-24"] = np.zeros(524288, "f4")
+        data["conv-24"] = np.full(24576, value, dtype="f4")
+        return data, result
+
+    monkeypatch.setattr(runner.lab, "_branch", fake)
+    with runner.history(CASE) as h:
+        for overlap in [[row, point], [row, matrix], [channel, c.convolution(24, 7, 1)]]:
+            with pytest.raises(ValueError, match="overlap"):
+                h.branch(states=overlap)
+    given = dict(CASE, id="given", turns=["given test"])
+    with runner.align(given, CASE, anchor="test", states=[row, channel]) as pair:
+        arm = pair.transplant(row)
+        assert arm.memory[row].delta == pytest.approx(128**0.5)
+        assert arm.memory[channel].delta == 0 and arm.memory[channel].end is None
+        assert runner.commons.records[arm.run.id].result["banks"][1]["verified"]
+        assert pair.base.memory[row].before[0] == 2
+        with pytest.raises(ValueError, match="pre-update"):
+            pair.branch(transplant={row: replace(pair.source.donor(row), data=bytes(512))})
+        with pytest.raises(ValueError, match="addresses"):
+            pair.branch(transplant={channel: pair.source.donor(row)})
+        with pytest.raises(ValueError, match="boundary"):
+            pair.source.donor(point)
+
+
+@pytest.mark.parametrize("direction,sign", [("higher", 1), ("lower", -1)])
+def test_interventional_ranking(runner, monkeypatch, direction, sign):
+    # Planted losses 2, 3, 9 jointly, controls 1. Donor gains 4 and -2.
+    x, y = c.head(24, 2), c.head(24, 3)
+    original = runner.lab._branch
+
+    def fake(ids, cut, mode, plan, limit, memory, timeline):
+        data, result = original(ids, cut, mode, plan, limit)
+        if b"given" in bytes(ids):
+            for pos, layer in plan:
+                data[f"{pos}.{layer}.head"] *= 2
+        edits = plan[(cut, 24)]
+        knocked = {k for k, v in edits.items() if v == 0}
+        delta = (
+            -9 if {x, y} <= knocked else -2 if x in knocked else -3 if y in knocked else -1 if knocked else 0
+        )
+        if isinstance(edits.get(x), c.Donor):
+            delta = 4
+        if isinstance(edits.get(y), c.Donor):
+            delta = -2
+        result["text"] = str(10 + delta)
+        lp = -np.log1p(np.exp(-1))
+        data["timeline"] = np.array([lp, lp, lp - (0.25 if x in knocked else 0.01), lp])
+        return data, result
+
+    monkeypatch.setattr(runner.lab, "_branch", fake)
+    given = dict(CASE, id="given", turns=["given test"], prefix="xyz")
+    assay = discovery.Assay("planted", "1", "points", lambda case, row: float(row["text"]), better=direction)
+    with runner.align(
+        given,
+        dict(CASE, prefix="xyz"),
+        anchor=schedule.prompt_last,
+        watch=[24],
+        generate=True,
+        timeline=True,
+        tokens=[1],
+    ) as pair:
+        ranking = pair.rank([x, y], assay, offsets=[0, 1], trace_token=1, threshold=0.1)
+        a, b = ranking.rows[x], ranking.rows[y]
+        assert (a["necessity"], b["necessity"]) == (2 * sign, 3 * sign)
+        assert (a["specificity"], b["specificity"]) == (1, 2)
+        assert (a["sufficiency"], b["sufficiency"]) == (4 * sign, -2 * sign)
+        assert (a["conditional"], b["conditional"]) == (6 * sign, 7 * sign)
+        assert ranking.ordered("persistence") == [(x, 1), (y, 0)]
+        assert not a["at_horizon"]
+        assert len(a["controls"][0]["matches"]) == 2
+        assert runner.commons.records[ranking.id].result["joint_loss"] == 9 * sign
+        inactive = c.expert(24, 200)
+        absent = pair.rank([inactive], assay, offsets=[0])
+        assert absent.ordered() == [] and absent.rows[inactive]["missing_peers"] == 1
+        assert absent.rows[inactive]["sufficiency"] is None
+        assert runner.commons.records[absent.id].status == "inconclusive"
+        with pytest.raises(ValueError, match="persistence"):
+            pair.rank([x], assay, trace_token=1)
+        with pytest.raises(ValueError, match="distinct"):
+            pair.rank([x, x], assay)
+        with pytest.raises(ValueError, match="distinct"):
+            pair.rank([c.route(24)], assay)

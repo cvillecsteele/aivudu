@@ -317,6 +317,10 @@ class Session:
             baseline, "component_taps", ()
         ):
             raise ValueError("a baseline needs the same component observations")
+        if baseline is not None and getattr(run, "memory_taps", ()) != getattr(baseline, "memory_taps", ()):
+            raise ValueError("a baseline needs the same memory observations")
+        if baseline is not None and getattr(run, "timeline", False) != getattr(baseline, "timeline", False):
+            raise ValueError("a baseline needs the same logit observation plan")
         for k in by:
             if any(k not in c for c in run.cases):
                 raise ValueError(f"every case needs {k}")

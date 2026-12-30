@@ -56,6 +56,7 @@ def compare(history, scales, assay, peers, norm_tol, weight_tol, seed, **options
         or not scales
         or any(
             not isinstance(k, Component)
+            or k.kind == "route"
             or isinstance(v, bool)
             or not isinstance(v, int | float)
             or not 0 <= v < 1

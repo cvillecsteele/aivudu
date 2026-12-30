@@ -14,6 +14,10 @@ Start from what you want to do or what went wrong. Each entry gives a first call
 | Substitute a head or expert write from another context | [`branch.donor`](api.md#transfer-a-write-across-contexts) |
 | Edit several supplied tokens and observe what persists | [`h.branch(events=...)`](api.md#intervene-at-multiple-supplied-tokens) |
 | Test cooperation or redundancy against active peers | [`h.compare`](api.md#compare-matched-peers-and-joint-effects) |
+| Compare matched contexts from the same request | [`run.align`](api.md#aligned-histories) |
+| Test whether a head's memory changes later behavior | [`pair.transplant`](api.md#transplant-memory-once) |
+| Recruit experts absent in the recipient | [`pair.reroute`](api.md#transplant-routing) |
+| Rank head or expert effects against controls | [`pair.rank`](api.md#rank-causal-contributions) |
 | Find which parts of an edit matter | [`s.prune`](#find-which-parts-matter) |
 | Compare two adapters, or an adapter with a prompt | [`s.evaluate`](#compare-two-arms-fairly) |
 | Test an adapter before anyone uses it | [`check.behavior`](#test-an-adapter) |

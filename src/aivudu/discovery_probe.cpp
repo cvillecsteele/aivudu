@@ -52,9 +52,57 @@ bool read_route(ggml_tensor * t, size_t offset, vector<float> & out) {
     return true;
 }
 
+// A bank is addressed only on entry to the suffix batch. No callback stays
+// armed during greedy decoding. Separate convolution and recurrent storage.
+struct Bank {
+    bool conv = false;
+    string key;
+    map<int, vector<float>> patches;
+
+    string apply(ggml_tensor * t, map<string, vector<float>> & rows) const {
+        const int n = conv ? 3*8192 : 128*128*32;
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
+            t->ne[0] != (conv ? 3 : 128) || t->ne[1] != (conv ? 8192 : 128) ||
+            t->ne[2] != (conv ? 1 : 32) || t->ne[3] != 1 || rows.count(key))
+            return "unsupported bank layout at " + key;
+        auto & before = rows[key];
+        before.resize(n);
+        ggml_backend_tensor_get(t, before.data(), 0, n*4);
+        if (patches.empty()) return {};
+        auto expected = before;
+        int end = 0;
+        for (const auto & [start, data] : patches) {
+            if (start < end || size_t(start) + data.size() > expected.size())
+                return "invalid bank mask";
+            copy(data.begin(), data.end(), expected.begin()+start);
+            end = start + int(data.size());
+        }
+        for (const auto & [start, data] : patches)
+            ggml_backend_tensor_set(t, data.data(), start*4, data.size()*4);
+        vector<float> actual(n);
+        ggml_backend_tensor_get(t, actual.data(), 0, n*4);
+        if (memcmp(actual.data(), expected.data(), n*4)) return "bank integrity failure at " + key;
+        return {};
+    }
+};
+
 struct Components {
     struct Node { string kind; vector<Tap> taps; };
     map<string, Node> nodes;
+    map<string, Bank> banks;
+    bool timeline = false;
+
+    void memory(int layer, bool conv, int start, vector<float> data) {
+        string suffix = "-" + to_string(layer);
+        // Layer 1 also has an earlier, unrelated 9-wide convolution buffer.
+        string name = (conv ? "conv_state_at" : "state_predelta") + suffix + (conv && layer==1 ? "#1" : "#0");
+        auto & bank = banks[name];
+        bank.conv = conv;
+        bank.key = (conv ? "conv" : "state") + suffix;
+        if (!data.empty() && !bank.patches.emplace(start, std::move(data)).second)
+            throw runtime_error("repeated state edit");
+        if (!conv) banks["new_state"+suffix+"#0"].key = "end"+suffix;
+    }
     string error;
 
     void add(const Tap & tap) {
@@ -73,6 +121,10 @@ struct Components {
 
     void apply(ggml_tensor * t, const string & name, const vector<Row> & at,
                map<string, vector<float>> & rows) {
+        if (auto it = banks.find(name); it != banks.end()) {
+            error = it->second.apply(t, rows);
+            return;
+        }
         auto & node = nodes.at(name);
         const string & kind = node.kind;
         for (const auto & tap : node.taps) {
@@ -86,7 +138,7 @@ struct Components {
             const bool ids = kind == "ids";
             const int width = kind == "head" ? 4096 : ids || kind == "weight" ? 8 : 2048;
             // llama.cpp selects only the logit rows before the final FFN.
-            const bool last = tap.layer == 39 && kind != "head";
+            const bool last = !timeline && tap.layer == 39 && kind != "head";
             const int n = last ? 1 : count;
             if ((last && token != count - 1) || t->type != (ids ? GGML_TYPE_I32 : GGML_TYPE_F32) ||
                 t->ne[0] != width || t->ne[1] != (packed ? 8 : n) ||
@@ -105,12 +157,30 @@ struct Components {
             }
             auto & before = rows[tap.key(kind)];
             if (!before.empty()) { error = "duplicate tap at " + name; return; }
+            const auto it = tap.edits.find({"route", 0});
+            const auto donor = it == tap.edits.end() ? nullptr : it->second.donor;
             if (ids) {
                 if (!read_route(t, offset, before)) { error = "invalid expert IDs at " + name; return; }
+                if (donor) {
+                    if (donor->size()!=8 && donor->size()!=16) { error="bad route width"; return; }
+                    rows[tap.key("original_ids")] = before;
+                    int32_t selected[8];
+                    for (int j=0; j<8; ++j) selected[j]=int32_t(donor->at(j));
+                    ggml_backend_tensor_set(t, selected, offset, sizeof(selected));
+                    before.clear();
+                    if (!read_route(t, offset, before) || !equal(before.begin(),before.end(),donor->begin()))
+                        error="expert selection mismatch";
+                }
                 continue;
             }
             before.resize(size);
             ggml_backend_tensor_get(t, before.data(), offset, size * 4);
+            if (kind=="weight" && donor && donor->size()==16) {
+                rows[tap.key("recipient_weights")] = before;
+                ggml_backend_tensor_set(t,donor->data()+8,offset,8*4);
+                ggml_backend_tensor_get(t,before.data(),offset,8*4);
+                if (memcmp(before.data(),donor->data()+8,8*4)) error="routing weight mismatch";
+            }
             const int span = kind == "head" ? (tap.layer % 4 == 3 ? 256 : 128) : 2048;
             vector<float> changed;
             for (const auto & [address, edit] : tap.edits) {
@@ -197,7 +267,7 @@ bool hook(ggml_tensor * t, bool ask, void * data) {
                 to_string(t->ne[1]) + "," + to_string(t->ne[2]) + "," + to_string(t->ne[3]));
             return false;
         }
-        bool need = (h.components && h.components->nodes.count(k)) || (h.capturing && h.want.count(k)) || h.edits.count(k);
+        bool need = (h.components && (h.components->nodes.count(k) || h.components->banks.count(k))) || (h.capturing && h.want.count(k)) || h.edits.count(k);
         if (need) h.asked[to_string(reinterpret_cast<uintptr_t>(t))] = k;
         return need;
     }
@@ -439,9 +509,12 @@ int main(int argc, char ** argv) try {
             }
             cout << snapshot.size() << endl;
         } else if (op == "branch") {
-            int cut, limit, taps;
-            cin >> cut >> limit >> taps;
+            int cut, limit, taps, banks, scores;
+            cin >> cut >> limit >> taps >> banks >> scores;
+            vector<int> selected(scores);
+            for (auto & id : selected) cin >> id;
             Components plan;
+            plan.timeline = !selected.empty();
             for (int j = 0; j < taps; ++j) {
                 Tap tap;
                 int changes;
@@ -462,6 +535,15 @@ int main(int argc, char ** argv) try {
                 }
                 plan.add(tap);
             }
+            for (int i = 0; i < banks; ++i) {
+                int layer, conv, start, size;
+                if (!(cin >> layer >> conv >> start >> size) || size < 0 || size > 128*128)
+                    throw runtime_error("bad bank data");
+                vector<float> data(size);
+                if (size && (cin.get() != '\n' || !cin.read(reinterpret_cast<char *>(data.data()), 4*size)))
+                    throw runtime_error("short bank data");
+                plan.memory(layer, conv, start, std::move(data));
+            }
             auto ids = read_ids();
             if (cut < 0 || cut >= int(ids.size()) || limit < 0 || int(ids.size()) + limit > length)
                 throw runtime_error("invalid branch length");
@@ -481,8 +563,9 @@ int main(int argc, char ** argv) try {
             h.rows.clear();
             h.components = &plan;
             Batch b(ctx.get());
-            for (int i = n == 0 ? 0 : cut; i < int(ids.size()); ++i)
-                b.add(0, ids[i], i, i+1 == int(ids.size()));
+            const int start = n == 0 ? 0 : cut;
+            for (int i = start; i < int(ids.size()); ++i)
+                b.add(0, ids[i], i, plan.timeline || i+1 == int(ids.size()));
             b.run(h);
             h.components = nullptr;
             if (!plan.error.empty()) {
@@ -491,6 +574,22 @@ int main(int argc, char ** argv) try {
             }
             const float * z = llama_get_logits_ith(ctx.get(), -1);
             h.rows["logits"].assign(z, z + nv);
+            if (plan.timeline) {
+                auto & trace = h.rows["timeline"];
+                for (int i=cut; i<int(ids.size()); ++i) {
+                    const float * logits = llama_get_logits_ith(ctx.get(), i-start);
+                    const double top = *max_element(logits, logits+nv);
+                    double total = 0;
+                    for (int j=0; j<nv; ++j) total += exp(logits[j]-top);
+                    const double norm = top + log(total);
+                    for (int id : selected) {
+                        if (id < 0 || id >= nv) { plan.error="invalid timeline token"; break; }
+                        trace.push_back(float(logits[id]-norm));
+                    }
+                    if (!plan.error.empty()) break;
+                }
+                if (!plan.error.empty()) { cout << "error " << plan.error << endl; continue; }
+            }
             vector<llama_token> out;
             for (int j = 0; j < limit; ++j) {
                 int id = max_element(z, z + nv) - z;

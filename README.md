@@ -143,6 +143,26 @@ The example checks self-replacement, then uses [`h.compare`](docs/api.md#compare
 
 **Match what you observe.** On Metal, changing which graph nodes the probe observed moved the score even when the transferred head output was identical. Keep the backend, prefill boundary and observed layers and tokens fixed. Paired assays and branch differences reject mismatched observation plans.
 
+### Separate memory, routing and output
+
+One chat supplies a fact. Another leaves it out. Both end with the same question. [Aligned histories](docs/api.md#aligned-histories) match the actual tokens from the question onward, even when the earlier contexts have different lengths.
+
+The [example](examples/aligned_histories.py) runs three kinds of experiment from the same recipient history.
+
+| Question | Operation |
+|---|---|
+| Does the earlier context leave a lasting change in a head? | [Copy its memory once](docs/api.md#transplant-memory-once) before processing the question, then let the model update it. |
+| Does the head deliver a different signal during the question? | [Replace its output](docs/api.md#transfer-a-write-across-contexts) at each aligned token. |
+| What happens if the recipient uses the experts chosen when the fact was given? | [Import the donor’s expert choices](docs/api.md#transplant-routing) and run those experts on recipient inputs. Compare recipient and donor weights. |
+
+The example also [ranks two heads](docs/api.md#rank-causal-contributions) by measured effects. It checks what changes when each is removed, replaced or removed alongside the other, and how long the score difference lasts after removal stops.
+
+```bash
+python examples/aligned_histories.py "$AIVUDU_MODEL" runs/aligned-example
+```
+
+Use a fresh directory. The example defaults to CPU and accepts `--device gpu`. In the [Qwen4 checks](docs/demiurge/aligned.md), copying the expert selection and weights raised the immediate score of “7” on both backends. The memory transfer left a measurable state difference on both, but its effect on that score changed sign. The three-token openings were too short to establish answer recovery.
+
 ### Choose a mechanism from the evidence
 
 What can the model already do, and what would help it do that at the right time? In the [arithmetic handoff](docs/handshake.md), the adapter supplied labels and controlled when to start the second operation. Qwen4 added the numbers, wrote the sum into ordinary generated text and used it to double the result. The adapter’s writers had zero weight on every digit.
@@ -287,10 +307,10 @@ python examples/governor_rebuild.py /tmp/governor.gguf
 
 Install the development extras with `uv pip install -e '.[dev]'` and run `python -m pytest -q`. For the local discovery probe integration, set `AIVUDU_MODEL` to the first shard as above and run `AIVUDU_PROBE_INTEGRATION=1 python -m pytest -q tests/test_probe.py`.
 
-The [branch](tests/test_component_probe.py) and [transfer](tests/test_transfer_probe.py) integration tests use the same `AIVUDU_MODEL`. Set `AIVUDU_COMPONENT_DEVICE` to `cpu` or `gpu` for Metal. The offline suite includes synthetic component checks.
+The [branch](tests/test_component_probe.py), [transfer](tests/test_transfer_probe.py) and [aligned history](tests/test_aligned_probe.py) integration tests use the same `AIVUDU_MODEL`. Set `AIVUDU_COMPONENT_DEVICE` to `cpu` or `gpu` for Metal. The offline suite includes synthetic component checks.
 
 ```bash
-AIVUDU_COMPONENT_DEVICE=cpu python -m pytest -qs tests/test_component_probe.py tests/test_transfer_probe.py
+AIVUDU_COMPONENT_DEVICE=cpu python -m pytest -qs tests/test_component_probe.py tests/test_transfer_probe.py tests/test_aligned_probe.py
 ```
 
 Full experimental reproductions, including the single latch, interlock, dynamics and reasoning benchmark, live in the companion [research](https://github.com/cvillecsteele/aivudu-research) and [archive](https://github.com/cvillecsteele/aivudu-archive) repositories. The [research guide](docs/research.md) shows how to combine them. The toolkit includes the compact inputs needed for its own examples and tests.
@@ -303,6 +323,7 @@ Aivudu combines activation observation, analytical synthesis, counterfactual rep
 |---|---|---|
 | Observe, perturb and evaluate a behavior | [Discovery instruments](docs/api.md#the-five-instruments) | `lab.Runner`, `observe`, `contrast`, `perturb`, `screen`, `prune`, `evaluate`, `fit`, `lab.export` |
 | Compare head and expert contributions | [Component branches](docs/api.md#component-branches) | `Runner.history`, `History.branch`, `Branch.donor`, `History.compare`, `components.head`, `components.expert`, `components.shared` |
+| Transfer memory or routing and rank effects | [Aligned histories](docs/api.md#aligned-histories) | `Runner.align`, `Pair.transplant`, `Pair.reroute`, `Pair.rank` |
 | Test an adapter and label it | [Behavior check and label](docs/api.md#behavior-check-and-label) | `check.behavior`, `check.Judge`, `labels.label` |
 | Check interference and composition | [Spectrum API and results](docs/spectrum.md) | `InterferenceSpectrum`, `Case`, `StateCheck`, `baseline`, `assess`, `composition` |
 | Discover how to change a behavior | [Discovery API](docs/api.md#behavioral-discovery) | `Specification`, `Session`, `Budget`, `Evidence` |

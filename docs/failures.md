@@ -18,6 +18,10 @@ Compare the same [component branch](api.md#component-branches) with `mode="resto
 
 When an edit adds an observed layer or token, include it in the baseline via `watch` or `later`. Even with the same input and an identical edited head, [different graph observations changed a Metal score](demiurge/transfers.md). Use `h.compare` for automatic alignment of single and joint knockouts. A missing peer leaves specificity unresolved. An `identical` donor replacement delivered no change. Check the source token and the pre-edit vector before attributing a null result to downstream compensation.
 
+For [aligned histories](api.md#aligned-histories), match the supplied reply prefix as well as the literal question. A token boundary can move with whitespace. If a donor expert is absent in the recipient, try importing the selection with recipient weights first. Then compare donor weights. A route change can recruit an expert without transferring its output.
+
+Boundary memory requires split prefill. Compare with a freshly split sibling, holding state taps and `timeline` fixed. Check the injected L2 change and final recurrent distance separately. A surviving difference can have little effect on the answer. Keep claims about state transfers specific to the tested prefill plan.
+
 ## Weak specification
 
 **Separate the causes.** Run the prompt alone on the same cases. If it also misses your bar, the mechanism is not the first problem. Look for instructions that conflict and for traits that the judge reads differently from you.

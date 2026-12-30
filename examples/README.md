@@ -19,6 +19,7 @@ Install the package from the [toolkit root](../README.md#quickstart). Run the co
 | Measure a known effect, test new sites and compile an edit | [Setup](../README.md#run-a-discovery-experiment), [first experiment](first_experiment.py), [cases](first_experiment.json), [site search](screen_to_adapter.py) |
 | Compare single and joint head and expert knockouts | [Component branches](component_branches.py) with a first GGUF shard and a fresh directory, [validation](../docs/demiurge/components.md) |
 | Substitute a donor write and compare matched peers | [Component transfer](component_transfer.py) with the first shard and a fresh directory, [measurements](../docs/demiurge/transfers.md) |
+| Separate state, routing and output, then rank two heads | [Aligned histories](aligned_histories.py) with the first shard and a fresh directory, [measurements](../docs/demiurge/aligned.md) |
 | Check an adapter | [Interference guide](../docs/spectrum.md), [live screen](check_spectrum.py) |
 | Start with Qwen4 output edits | [Literal](gguf_literal.py), [dispatch](gguf_dispatch.py), [handoff](gguf_handshake.py), [commands](../README.md#earlier-qwen4-experiments) |
 | Edit Qwen3 on Apple silicon | [Setup](../README.md#qwen3-on-apple-silicon), [literal](literal.py), [sequence](sequence.py), [router](router.py) |

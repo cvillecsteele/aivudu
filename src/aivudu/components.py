@@ -12,11 +12,14 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
+from . import component_memory as banks_api
+from .component_memory import convolution as convolution
+from .component_memory import state as state
 from .lab import CLOSE, CODE, Run
 from .resources import digest, fingerprint
 from .schedule import Exposure
 
-_VERSION = fingerprint([CODE, digest(__file__)])
+_VERSION = fingerprint([CODE, digest(__file__), digest(banks_api.__file__)])
 
 
 def _layer(layer):
@@ -37,7 +40,7 @@ class Component:
     index: int
 
     def __post_init__(self):
-        counts = {"head": _heads(_layer(self.layer)), "expert": 256, "shared": 1}
+        counts = {"head": _heads(_layer(self.layer)), "expert": 256, "shared": 1, "route": 1}
         if type(self.index) is not int or not 0 <= self.index < counts.get(self.kind, 0):
             raise ValueError(f"invalid component {self}")
 
@@ -52,6 +55,11 @@ def head(layer, index):
     return Component(layer, "head", index)
 
 
+def route(layer):
+    """The complete ordered top-eight expert selection at this layer."""
+    return Component(layer, "route", 0)
+
+
 def shared(layer):
     """The layer's gated shared expert."""
     return Component(layer, "shared", 0)
@@ -63,7 +71,7 @@ class Donor:
 
     source: str
     position: int
-    site: Component
+    site: Component | banks_api.Memory
     data: bytes = field(repr=False)
 
     @property
@@ -98,6 +106,16 @@ class Layer:
     position: int
     layer: int
     writes: dict[Component, Write]
+    original_route: tuple = ()
+    recipient_weights: tuple = ()
+
+    def routing_bytes(self, weights):
+        if weights not in ("recipient", "donor"):
+            raise ValueError("weights must be recipient or donor")
+        values = list(self.route)
+        if weights == "donor":
+            values.extend(self.writes[expert(self.layer, k)].weight for k in self.route)
+        return np.asarray(values, dtype="<f4").tobytes()
 
     def ranked(self, kind):
         """Active writes of one kind by decreasing pre-edit L2 norm, then model ID."""
@@ -127,10 +145,26 @@ class Branch:
     best: int
     logp: dict[int, float]
     events: dict[tuple[int, Component], str] = field(default_factory=dict)
+    memory: dict[banks_api.Memory, banks_api.MemoryRead] = field(default_factory=dict)
+
+    @property
+    def timeline(self):
+        """Selected next-token log probabilities by offset from the history boundary."""
+        return self.run.rows[0].get("timeline", [])
+
+    def route_donor(self, layer, *, weights, position=None):
+        """Use the observed IDs, optionally including their normalized weights."""
+        pos = self.position if position is None else position
+        data = self.at(layer, position=pos).routing_bytes(weights)
+        return Donor(self.run.id, pos, route(layer), data)
 
     def donor(self, site, *, position=None):
         """Take this site's write before its own edit, including its original gate or weight."""
         pos = self.position if position is None else position
+        if isinstance(site, banks_api.Memory):
+            if site not in self.memory or pos != self.position:
+                raise ValueError("memory donor must be observed at the history boundary")
+            return Donor(self.run.id, pos, site, self.memory[site].before.astype("<f4", copy=False).tobytes())
         if not isinstance(site, Component) or type(pos) is not int:
             raise ValueError("donor needs a component and an integer position")
         layer = self.observations.get((pos, site.layer))
@@ -151,9 +185,22 @@ class Branch:
             raise ValueError("audit the same history and observed positions")
         if self.logp.keys() != reference.logp.keys():
             raise ValueError("audit the same token scores")
+        if self.memory.keys() != reference.memory.keys():
+            raise ValueError("audit the same memory observations")
         issues = []
+        for site, x in self.memory.items():
+            y = reference.memory[site]
+            for name in ("before", "applied", "end"):
+                a, b = getattr(x, name), getattr(y, name)
+                if b is not None and np.linalg.norm(a - b) > max(1e-6, 1e-5 * np.linalg.norm(b)):
+                    issues.append(f"{name} {site}")
         if check_intervention and self.run.intervention != reference.run.intervention:
             issues.append("intervention or exposure")
+        if len(self.timeline) != len(reference.timeline):
+            raise ValueError("audit the same logit observation plan")
+        for i, (row, ref) in enumerate(zip(self.timeline, reference.timeline, strict=True)):
+            if any(abs(p - ref[t]) > 1e-4 for t, p in row.items()):
+                issues.append(f"timeline {i}")
         if self.best != reference.best:
             issues.append("best token")
         for t, p in self.logp.items():
@@ -164,7 +211,7 @@ class Branch:
                 issues.append(key)
         for key, layer in self.observations.items():
             other = reference.observations[key]
-            if layer.route != other.route:
+            if layer.route != other.route or layer.original_route != other.original_route:
                 issues.append(f"route {key}")
             for site in sorted(layer.writes.keys() & other.writes.keys()):
                 a, b = layer.writes[site], other.writes[site]
@@ -183,9 +230,9 @@ class Branch:
         """Compare aligned observations only. A missing expert has no paired norm."""
         if self.parent != base.parent:
             raise ValueError("compare branches of the same history")
-        if self.run.prefill_cut != base.run.prefill_cut:
+        if self.run.timeline != base.run.timeline or self.run.prefill_cut != base.run.prefill_cut:
             raise ValueError("compare interventions with the same batching")
-        if self.observations.keys() != base.observations.keys():
+        if self.observations.keys() != base.observations.keys() or self.memory.keys() != base.memory.keys():
             raise ValueError("compare the same component observations")
         changes = {}
         for key in self.observations:
@@ -217,10 +264,19 @@ def _observe(rows, pos, layer, edits, vectors):
         return x
 
     ids, weights = read("ids", 8), read("weight", 8)
-    if (ids != np.floor(ids)).any() or min(ids) < 0 or max(ids) >= 256 or len(set(ids)) != 8:
-        raise RuntimeError("invalid expert IDs")
-    if min(weights) < 0 or abs(float(weights.sum()) - 1) > 1e-4:
-        raise RuntimeError("invalid router weights")
+
+    def validate_route(choices, gates):
+        if (
+            (choices != np.floor(choices)).any()
+            or min(choices) < 0
+            or max(choices) >= 256
+            or len(set(choices)) != 8
+        ):
+            raise RuntimeError("invalid expert IDs")
+        if min(gates) < 0 or abs(float(gates.sum()) - 1) > 1e-4:
+            raise RuntimeError("invalid router weights")
+
+    validate_route(ids, weights)
     writes = {}
 
     def record(site, slot, row, weight=None):
@@ -249,7 +305,15 @@ def _observe(rows, pos, layer, edits, vectors):
         total += record(expert(layer, int(ids[j])), j, row, float(weights[j]))
     if not np.allclose(total, read("sum", 2048), atol=1e-6, rtol=1e-5):
         raise RuntimeError("weighted experts do not reconstruct the routed sum")
-    return Layer(pos, layer, writes)
+    action = edits.get(route(layer))
+    original = read("original_ids", 8) if action else ids
+    recipient = read("recipient_weights", 8) if action and len(action.data) == 64 else weights
+    if action:
+        validate_route(original, recipient)
+    result = Layer(pos, layer, writes, tuple(map(int, original)), tuple(map(float, recipient)))
+    if action and action.data != result.routing_bytes("donor" if len(action.data) == 64 else "recipient"):
+        raise RuntimeError("routing transplant did not land")
+    return result
 
 
 def _plan(position, length, scales, watch, later, events=None):
@@ -270,6 +334,8 @@ def _plan(position, length, scales, watch, later, events=None):
             changes = plan.setdefault((pos, site.layer), {})
             if site in changes:
                 raise ValueError("overlapping edits at one component and token")
+            if site.kind == "route" and not isinstance(action, Donor):
+                raise ValueError("a route requires a routing donor")
             if isinstance(action, Donor):
                 if action.site != site:
                     raise ValueError("donor must address the same component")
@@ -303,6 +369,7 @@ class History:
         self._ids, self._boundary = tuple(ids), boundary
         self._request, self._position = request, position
         self._open = False
+        self._alignment_id = None
 
     @property
     def id(self):
@@ -370,6 +437,30 @@ class History:
             raise ValueError("donor and recipient must use the same prefill convention")
         if source.conditions["split"] == "verification" and self._request["split"] != "verification":
             raise ValueError("verification donors cannot feed discovery")
+        if type(donor.data) is not bytes:
+            raise ValueError("invalid donor bytes")
+        if isinstance(donor.site, banks_api.Memory):
+            ident = donor.identity()
+            if (
+                donor.position != request["position"]
+                or len(donor.data) != donor.site.width * 4
+                or not any(
+                    m["site"] == ident["site"] and m["sha256"] == ident["sha256"]
+                    for m in source.result.get("memory", [])
+                )
+            ):
+                raise ValueError("memory donor does not match the recorded pre-update bank")
+            return
+        if donor.site.kind == "route":
+            for row in source.result["observations"]:
+                if (row["position"], row["layer"]) != (donor.position, donor.site.layer):
+                    continue
+                choices = [w for w in row["writes"] if w["site"]["kind"] == "expert"]
+                ids = [w["site"]["index"] for w in choices]
+                weights = [w["weight"] for w in choices] if len(donor.data) == 64 else []
+                if np.asarray(ids + weights, dtype="<f4").tobytes() == donor.data:
+                    return
+            raise ValueError("route donor does not match the recorded expert selection")
         width = 4096 // _heads(donor.site.layer) if donor.site.kind == "head" else 2048
         if (
             type(donor.data) is not bytes
@@ -390,6 +481,9 @@ class History:
         scales=None,
         *,
         events=None,
+        states=(),
+        transplant=None,
+        timeline=False,
         watch=(),
         later=None,
         tokens=(),
@@ -417,8 +511,16 @@ class History:
             raise ValueError("scales must be a mapping from components to multipliers")
         plan = _plan(self.position, len(self._ids), scales or {}, watch, later or {}, events)
         edits = {(pos, k): v for (pos, _), row in plan.items() for k, v in row.items()}
+        if transplant is not None and not isinstance(transplant, Mapping):
+            raise ValueError("transplant must map memory addresses to donors")
+        transplant = dict(transplant or {})
+        sites = banks_api.masks(states, transplant, mode)
+        if any(not isinstance(v, Donor) or k != v.site for k, v in transplant.items()):
+            raise ValueError("memory donor and recipient addresses must match")
         parents = [self.id]
-        for action in edits.values():
+        if self._alignment_id:
+            parents.append(self._alignment_id)
+        for action in (*edits.values(), *transplant.values()):
             if isinstance(action, Donor):
                 self._validate_donor(action, mode)
                 if action.source not in parents:
@@ -426,15 +528,29 @@ class History:
         tokens = list(tokens)
         if any(type(t) is not int or t < 0 for t in tokens):
             raise ValueError("expected nonnegative token IDs")
+        if timeline and (
+            not tokens
+            or len(tokens) > 256
+            or len(self._ids) - (0 if mode == "full" else self.position) > 2048
+        ):
+            raise ValueError("timeline needs 1–256 token IDs and at most 2048 decoded input positions")
         runner = self._runner
         limit = runner.limit if generate else 0
         runner._fits(self._case, len(self._ids) + limit)
 
         def call():
-            return runner.lab._branch(self._ids, self.position, mode, plan, limit)
+            args = (self._ids, self.position, mode, plan, limit)
+            if not sites and not timeline:
+                return runner.lab._branch(*args)
+            banks = [
+                (k.layer, k.bank == "conv", k.start, transplant[k].data if k in transplant else b"")
+                for k in sites
+            ]
+            return runner.lab._branch(*args, memory=banks, timeline=tokens if timeline else ())
 
         (raw, row), cost = runner.session.measure("branch", call)
         layers = {k: _observe(raw, *k, changes, vectors) for k, changes in plan.items()}
+        reads, mem_summary, banks = banks_api.observe(raw, sites, transplant)
         logits = raw["logits"].astype(float)
         if not np.isfinite(logits).all() or any(t >= len(logits) for t in tokens):
             raise ValueError("invalid logits or out-of-vocabulary token")
@@ -446,10 +562,27 @@ class History:
         if not generate:
             row = {}
         row.update(id=self._case["id"], best=best, next_logp=logp)
+        if timeline:
+            trace = raw["timeline"].reshape(len(self._ids) - self.position, len(tokens))
+            if not np.isfinite(trace).all() or any(
+                abs(trace[-1, j] - logp[t]) > 1e-4 for j, t in enumerate(tokens)
+            ):
+                raise RuntimeError("invalid timeline scores")
+            row["timeline"] = [dict(zip(tokens, map(float, scores), strict=True)) for scores in trace]
         status = {(p, k): _status(layers[p, k.layer].writes.get(k)) for p, k in edits}
         changed = []
         for (pos, site), action in sorted(edits.items()):
+            if site.kind == "route":
+                x = layers[pos, site.layer]
+                actual = tuple(x.writes[expert(site.layer, i)].weight for i in x.route)
+                status[pos, site] = (
+                    "rerouted"
+                    if x.original_route != x.route or actual != x.recipient_weights
+                    else "identical"
+                )
             detail = dict(donor=action.identity()) if isinstance(action, Donor) else dict(scale=action)
+            if site.kind == "route":
+                detail["weights"] = "donor" if len(action.data) == 64 else "recipient"
             changed.append(dict(**asdict(site), position=pos, status=status[pos, site], **detail))
         reused = self.position if mode == "restore" else 0
         request = dict(
@@ -460,14 +593,25 @@ class History:
             tokens=tokens,
             watch=sorted(plan),
             limit=limit,
-            intervention=dict(scales=changed, adapters=self._request["adapters"])
-            if edits or self._request["adapters"]
+            states=[asdict(k) for k in sites],
+            timeline=timeline,
+            intervention=dict(
+                scales=changed,
+                adapters=self._request["adapters"],
+                transplants=[
+                    dict(site=asdict(k), donor=transplant[k].identity(), delta=reads[k].delta)
+                    for k in sorted(transplant)
+                ],
+            )
+            if edits or transplant or self._request["adapters"]
             else None,
         )
         summary = [
             dict(
                 position=x.position,
                 layer=x.layer,
+                original_route=x.original_route,
+                recipient_weights=x.recipient_weights,
                 writes=[
                     dict(
                         site=asdict(w.site),
@@ -485,18 +629,22 @@ class History:
             for x in layers.values()
         ]
         identity = runner._log(
-            request, cost, 1, dict(row=row, observations=summary, reused_tokens=reused), parents=parents
+            request,
+            cost,
+            1,
+            dict(row=row, observations=summary, reused_tokens=reused, memory=mem_summary, banks=banks),
+            parents=parents,
         )
         seen = [
             Exposure(
-                int(pos < self._boundary and status[pos, k] != "unrouted"),
-                int(pos >= self._boundary and status[pos, k] != "unrouted"),
+                int(pos < self._boundary and status.get((pos, k)) != "unrouted"),
+                int(pos >= self._boundary and status.get((pos, k)) != "unrouted"),
                 self._boundary,
                 len(self._ids) - self._boundary + max(0, len(row.get("tokens", ())) - 1),
                 0,
-                status[pos, k] != "unrouted",
+                status.get((pos, k)) != "unrouted",
             )
-            for pos, k in sorted(edits)
+            for pos, k in [*sorted(edits), *((self.position, k) for k in sorted(transplant))]
         ]
         run = Run(
             id=identity,
@@ -508,9 +656,11 @@ class History:
             reused=False,
             prefill_cut=self.position if mode != "full" and self.position else None,
             component_taps=tuple(sorted(plan)),
+            memory_taps=sites,
+            timeline=timeline,
         )
         initial = {k: value for (pos, k), value in status.items() if pos == self.position}
-        return Branch(run, self.id, self.position, mode, reused, layers, initial, best, logp, status)
+        return Branch(run, self.id, self.position, mode, reused, layers, initial, best, logp, status, reads)
 
 
 @contextmanager

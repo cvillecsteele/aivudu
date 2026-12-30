@@ -247,18 +247,22 @@ class Lab:
                 self._send("release 0")
                 self._ready()
 
-    def _branch(self, ids, cut, mode, plan, limit):
+    def _branch(self, ids, cut, mode, plan, limit, memory=(), timeline=()):
         """Run a fixed suffix, collect selected rows and optionally decode greedily."""
         if not self._reserved:
             raise RuntimeError("branch needs an open history")
-        header = f"branch {('full', 'split', 'restore').index(mode)} {cut} {limit} {len(plan)}"
-        body = bytearray()
+        code = ("full", "split", "restore").index(mode)
+        header = f"branch {code} {cut} {limit} {len(plan)} {len(memory)} {len(timeline)}"
+        body = bytearray((" ".join(map(str, timeline)) + "\n").encode())
         for (pos, layer), edits in plan.items():
             body.extend(f"{layer} {pos} {len(edits)}\n".encode())
             for address, action in edits.items():
                 scale, data = (action, b"") if isinstance(action, float) else (1, action.data)
                 body.extend(f"{address.kind} {address.index} {scale} {len(data) // 4}\n".encode())
                 body.extend(data)
+        for layer, conv, start, data in memory:
+            body.extend(f"{layer} {int(conv)} {start} {len(data) // 4}\n".encode())
+            body.extend(data)
         body.extend(f"{len(ids)} {' '.join(map(str, ids))}\n".encode())
         start = time.monotonic()
         self._send(header, body)

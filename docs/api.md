@@ -12,6 +12,7 @@ Looking for a tool by goal or symptom? Use the [task index](tasks.md) and the [f
 | Choose storage and check connectivity | [Resource discovery and allocation](#qwen4-resource-discovery-and-allocation) |
 | Specify, compose and evaluate continuous state | [Dynamical primitives](#dynamical-primitives) |
 | Measure an internal signal and compile a leaky gate | [Reasoning governor](#reasoning-governor) |
+| Compare aligned histories and rank intervention effects | [Memory and routing](#aligned-histories) · [Causal ranking](#rank-causal-contributions) |
 | Observe and scale individual heads and experts | [Component branches](#component-branches) |
 | Replace a component output and repeat edits over time | [Donor transfer](#transfer-a-write-across-contexts) · [Multiple tokens](#intervene-at-multiple-supplied-tokens) |
 | Test joint effects against active controls | [Matched comparisons](#compare-matched-peers-and-joint-effects) |
@@ -439,9 +440,9 @@ with run.history(target, max_bytes=0) as h:
     delta = changed.logp[token] - base.logp[token]
 ```
 
-- `branch.donor(site, position=...)` takes a copy of the vector before that site's own edit. The source branch must have observed it with `vectors=True`. The default position is the history boundary. The caller chooses which source and recipient tokens correspond. Other earlier edits can affect the source vector.
-- The same component address must exist on both sides. A routed expert supplies its complete weighted write. The recipient keeps its own router selection and weight metadata. The donor vector already includes the source weight. If the recipient does not select that ID, the edit is `unrouted`. A missing source raises an error.
-- A replacement has `scale=None` and status `replaced` or `identical`. It changes an output write. The recurrent state update for that head has already happened. To check a self-replacement, `check_intervention=False` ignores the deliberate difference in action descriptions and still compares the observed results.
+- `branch.donor(site, position=...)` takes a copy of the vector before that site's own edit. The source branch must have observed it with `vectors=True`. The default position is the history boundary. The caller chooses which source and recipient tokens correspond. For an exact shared suffix, [align the cases](#aligned-histories) first. Other earlier edits can affect the source vector.
+- The same component address must exist on both sides. A routed expert supplies its complete weighted write. The recipient keeps its own router selection and weight metadata. The donor vector already includes the source weight. If the recipient does not select that ID, the edit is `unrouted`. A missing source raises an error. To recruit a missing recipient expert, [transfer the route](#transplant-routing).
+- A replacement has `scale=None` and status `replaced` or `identical`. It changes an output write. The recurrent state update for that head has already happened. To change what it remembers, [transplant memory before the update](#transplant-memory-once). To check a self-replacement, `check_intervention=False` ignores the deliberate difference in action descriptions and still compares the observed results.
 - The source run becomes an evidence parent. Aivudu checks the recorded vector digest, target, code, adapters, context length, reasoning setting and full versus split prefill. Verification donors cannot feed discovery. Keep vectors local. Digests in the inventory cannot recreate a donor.
 
 ### Intervene at multiple supplied tokens
@@ -479,6 +480,71 @@ with run.history(target, max_bytes=0) as h:
 For each target, controls use the same scale and distinct active peers of the same kind at the same token and layer. All focal sites are excluded. The nearest peers minimize the sum of absolute fractional differences from the target's norm and, for routed experts, router weight. Each difference must pass its own tolerance (both default to 0.25). The seed breaks ties. Set `peers=0` to omit controls. A shared expert has no same-kind peer in its layer.
 
 `panel.report` records scores, matches, rejected candidates, missing peers and assay changes in the original units. A single effect subtracts the baseline. A conditional effect subtracts the corresponding leave-one-out score from the joint score. For two sites, `interaction` is the joint effect minus both single effects. For larger sets, `nonadditivity` is the departure from summed single effects and includes lower-order interactions. Missing exposures or scores leave affected contrasts undefined. A failed sham suppresses effects. An incomplete comparison is marked `inconclusive`. A complete one is `observational`. Inspect the peer effects before inferring specificity. See the [runnable example](../examples/component_transfer.py) and [CPU and Metal checks](demiurge/transfers.md).
+
+
+### Aligned histories
+
+Use `run.align` when two cases lead into the same request. The [example](../examples/aligned_histories.py) compares four ways a known fact could influence the model. Each branch starts from the original recipient.
+
+```python
+from aivudu import components as c, discovery
+
+given = dict(id="given", turns=["The number is 7.\nWhat is the number?"])
+missing = dict(id="missing", turns=[
+    "There is no number available anywhere in this message.\nWhat is the number?"
+])
+digit = run.lab.encode("7")[0]
+score = discovery.Assay("digit", "1", "nats", lambda case, row: row["next_logp"][digit])
+head, matrix = c.head(24, 5), c.state(24, 5)
+with run.align(given, missing, anchor="What is", watch=[24, 27], states=[matrix],
+               tokens=[digit], timeline=True, generate=True) as pair:
+    source_pos, recipient_pos = pair.alignment.positions(0)
+    write = pair.transfer(head)
+    memory = pair.transplant(matrix)
+    choices = pair.reroute(24, weights="recipient")
+    weighted = pair.reroute(24, weights="donor")
+    ranks = pair.rank([head, c.head(27, 2)], score, offsets=[0], trace_token=digit)
+    print(ranks.ordered("sufficiency"))
+```
+
+The anchor is a unique literal in the rendered prompt, a schedule selecting one supplied token, or a pair of anchors in source and recipient order. Include leading whitespace if it belongs to the token. Aivudu checks the actual token IDs from the anchor through the last supplied token, including any supplied reply prefix, and the relative prompt/reply boundary. Unequal earlier lengths are fine. A shared ending alone does not establish that the cases are comparable.
+
+- `pair.alignment` holds absolute `source` and `recipient` starts, suffix `length`, relative reply boundary `reply` and suffix digest. The boundary can be negative when starting inside a supplied reply. `positions(i)` converts a zero-based offset to two absolute positions for `branch.at(layer, position=...)`.
+- `pair.source` and `pair.base` are the two unedited branches. The source history closes before the recipient opens. Both capture vectors at `watch` layers for every selected offset. The default covers the entire suffix. Use `offsets=[...]` to stay within 256 layer-position observations, or to watch layer 39 at the final supplied token only. `transfer` and `reroute` accept subsets of those offsets. Free generation runs after the edits have stopped.
+- `pair.branch(events={0: {head: 0.5}}, transplant={matrix: pair.source.donor(matrix)})` combines a boundary transfer with edits at relative offsets. Supply donors from the source or base at the matching offset. The lower-level `h.branch` uses absolute positions. Evidence links both histories, the alignment, masks, donor digests and measured runs.
+- Default `mode="restore"` uses one snapshot at a time. Audit by repeating the same `pair.branch` with `mode="split"` and checking `mismatches`. Use `mode="full"` for an entire unsplit experiment without boundary state. Keep the observation plan fixed, including `states` and `timeline`. A comparison under split prefill only establishes an effect under that batching.
+
+#### Transplant memory once
+
+`c.state(layer, head)` selects one 128 × 128 recurrent matrix in Qwen4 runtime order. Add `value` to select one row across keys and `key` to select a single entry. `c.convolution(layer, channel)` selects three stored samples from one of 8192 channels. Add `slot` to select one runtime sample. Attention layers have neither bank. Choose up to 256 nonoverlapping addresses in `states`.
+
+`pair.transplant(*addresses)` copies just those values from the donor **before** the first aligned update, even if observation offsets start later. The hook checks the entire edited bank byte for byte, including untouched entries. The model then processes the suffix normally. KV and other banks receive no direct edits. Later updates may change them. The lower-level equivalent is `h.branch(states=[matrix], transplant={matrix: donor})` with a donor obtained from `source.donor(matrix)`. Donors always supply pre-update values.
+
+Inspect `arm.memory[matrix]` for flat `before` and `applied` arrays, L2 change `delta` and recurrent `end` after all supplied tokens, before free generation. Convolution `end` is unavailable. Compare `end` to `pair.base.memory[matrix].end` for a remaining state difference. Test behavioral persistence independently. Self-transfer should give zero dose and `arm.mismatches(pair.base, check_intervention=False) == []`.
+
+#### Transplant routing
+
+`pair.reroute(layer, weights=...)` copies the ordered top eight expert IDs at each requested token, including experts absent in the recipient. Both policies evaluate those experts on the **recipient's activations**. `"recipient"` renormalizes the recipient router's scores over the imported IDs. `"donor"` also copies the eight donor weights. Neither imports the donor's expert outputs. The shared path is untouched.
+
+Inspect `layer.original_route` for the selection just before the edit, `layer.route` for the active IDs, `layer.recipient_weights` for the recipient gates over those IDs and `layer.writes[c.expert(layer.layer, id)].weight` for the applied gate. `arm.events` reports `rerouted` or `identical`. Combine `c.route(24): pair.source.route_donor(24, weights="recipient")` and a named expert knockout in the same event to test a newly recruited expert. Its ID resolves after rerouting. Verify exposure and inspect `arm.differences(pair.base)` downstream.
+
+#### Rank causal contributions
+
+`pair.rank(sites, assay, offsets=...)` tests head, shared and routed expert **writes** over the chosen window. It checks a scale-one sham, runs single and joint knockouts, leave-one-out arms, donor replacements and matched peer knockouts. Identical knockout requests reuse a measurement. Choose candidates explicitly. Each additional candidate or control can cost another suffix execution.
+
+Let `U` equal the assay score for a higher-is-better assay or its negative for a lower-is-better assay. Let `L(S)` equal baseline `U` minus `U` with set `S` knocked out, and `C` denote all nominated sites.
+
+| `ranks.ordered(metric)` | Meaning for site `i` |
+|---|---|
+| `necessity` | `L({i})`. Positive means removal hurt. |
+| `sufficiency` | `U` after importing the write minus baseline `U`. Positive means transfer helped. It need not restore the donor's behavior. |
+| `specificity` | Absolute single loss minus the mean absolute matched peer loss. Positive means a larger effect than these peers. |
+| `conditional` | `L(C) - L(C without i)`. The extra loss when the other nominated sites are already absent. |
+| `persistence` | Last supplied-token lag after the final knockout where the absolute change in the tracked token's next log probability exceeds `threshold` (default 0.01 nats). Zero means no later crossing. |
+
+`ranks.rows[site]` retains run IDs, coverage, peer matches, missing counts, signed log probability changes in `trace` and `at_horizon` when the last observed lag still exceeds threshold. Later crossings can follow gaps. Persistence needs `timeline=True`, a `trace_token` in `tokens` and at least one later supplied position. `branch.timeline[i]` gives the next-token log probabilities after processing offset `i`. Capturing logits at every decoded input position costs memory and can change batching. Limits are 256 tracked tokens and 2048 positions per decoded input batch.
+
+The same peer must pass all applicable [matching tolerances](#compare-matched-peers-and-joint-effects) at every chosen offset. The default is one peer. Unavailable contrasts stay `None` and drop out of the descending order. Inspect coverage when an expert is absent, the dose is zero, or the control set is incomplete. A failed sham aborts ranking. `ranks.scores` maps run IDs to raw assay scores. The response in the commons links each arm. These are local intervention effects for one pair. [CPU and Metal disagreed](demiurge/aligned.md) even on their signs. Repeat on independent pairs and protected cases before choosing a mechanism.
 
 
 ### Session operations

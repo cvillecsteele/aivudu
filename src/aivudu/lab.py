@@ -239,6 +239,8 @@ class Run:
     # Absolute position where prefill was split. None for ordinary unsplit execution.
     prefill_cut: int | None = None
     component_taps: tuple[tuple[int, int], ...] = ()  # (absolute token position, layer)
+    memory_taps: tuple = ()
+    timeline: bool = False
 
 
 class Runner:
@@ -299,6 +301,12 @@ class Runner:
                 temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, samples=samples
             )
             self.settings["sampling"] = self.sampling
+
+    def align(self, source, recipient, *, anchor, **options):
+        """Open matched histories starting at an exact common token suffix. See aligned.align."""
+        from .aligned import align
+
+        return align(self, source, recipient, anchor=anchor, **options)
 
     def history(self, case, *, before=prompt_last, adapters=(), split="discovery", max_bytes=512 << 20):
         """Open a single-sequence Qwen4 component experiment before one supplied token.
