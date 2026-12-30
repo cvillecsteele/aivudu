@@ -7,6 +7,7 @@ Compiler and the top-level editing operations target the optional MLX backend.
 """
 
 from . import (
+    check,
     composition,
     demos,
     discovery,
@@ -14,6 +15,7 @@ from . import (
     dynamics_qwen,
     governor,
     lab,
+    labels,
     latch,
     probe,
     resources,
@@ -59,6 +61,7 @@ from .spectrum import InterferenceSpectrum
 from .state_sequence import SequencePlan, Trace, compile_sequence
 
 __all__ = [
+    "check",
     "composition",
     "demos",
     "discovery",
@@ -66,6 +69,7 @@ __all__ = [
     "dynamics_qwen",
     "governor",
     "lab",
+    "labels",
     "latch",
     "probe",
     "resources",
