@@ -42,8 +42,9 @@ def render(turns: Sequence[str], *, system: str = "", reasoning: str = "off") ->
         raise ValueError(f"the reasoning effort is one of {', '.join(EFFORTS)}")
     if len(turns) % 2 == 0:
         raise ValueError("a prompt ends with a user turn")
-    system = f"{system}\n\n" if system else ""
-    text = f"<|im_start|>system\n{system}Reasoning effort is set to {reasoning}.<|im_end|>\n"
+    text = f"<|im_start|>system\nReasoning effort is set to {reasoning}.<|im_end|>\n"
+    if system:
+        text += f"<|im_start|>system\n{system}<|im_end|>\n"
     for i, t in enumerate(turns):
         role, think = ("assistant", "<think></think>") if i % 2 else ("user", "")
         text += f"<|im_start|>{role}\n{think}{t}<|im_end|>\n"

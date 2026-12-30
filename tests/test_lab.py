@@ -116,7 +116,10 @@ def test_the_template_and_boundary_belong_to_the_runner(tmp_path):
     text = bytes(ids).decode()
     assert text.endswith("<think></think>Sure") and length == len(ids) - 4
     assert "<|im_start|>user\nhi<|im_end|>\n" in text
-    assert "system\nBe brief.\n\nReasoning effort" in lab.render(["hi"], system="Be brief.")
+    assert lab.render(["hi"], system="Be brief.").startswith(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+    )
     with pytest.raises(ValueError, match="user turn"):
         lab.render(["hi", "hello"])
 
