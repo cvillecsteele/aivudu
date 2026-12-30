@@ -282,3 +282,78 @@ def test_a_label_says_when_reasoning_and_rebuilds_are_untested(bench):
     made = labels.label(s.commons, paths["sham"])
     assert "reasoning on" not in made["not_tested"]
     assert "reasoning off" in made["not_tested"]
+
+
+def served(text, system=""):
+    system = f"<|im_start|>system\n{system}<|im_end|>\n" if system else ""
+    return (
+        f"<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n{system}"
+        "<|im_start|>user\nearlier<|im_end|>\n"
+        f"<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>"
+    )
+
+
+def rendered(split):
+    return {
+        k: [
+            dict(c, rendered=served(c["turns"][0]), rendered_with_prompt=served(c["turns"][0], "Swear."))
+            for c in v
+        ]
+        for k, v in panel(split).items()
+    }
+
+
+def test_rendered_cases_need_a_second_prompt_for_the_prompt_arm(bench):
+    s, run, paths = bench
+    judge = check.Judge(s, dict(vulgar="It swears."), length=1024)
+    given = dict(traits=[judge.trait("vulgar")], correct=right, judge=judge, prompt="Swear.")
+    given |= dict(use="a toy", unacceptable=["x"], controls=[paths["sham"]])
+    r = s.commons.records[check.behavior(s, run, paths["good"], rendered("tune"), **given)]
+    assert r.result["arms"]["prompt"]["shows"]["mean"] == 1
+    assert r.result["arms"]["unedited"]["shows"]["mean"] == 0
+    assert r.conditions["multi_turn"] == 42
+    passes = s.meter.passes
+    for change, message in (
+        (dict(rendered_with_prompt=None), "rendered_with_prompt"),
+        (dict(rendered_with_prompt=served("fresh talk 0")), "rendered_with_prompt"),
+        (dict(rendered_with_prompt="unfinished"), "ending"),
+        (dict(turns=[]), "turns"),
+    ):
+        panels = rendered("fresh")
+        panels["behavior"][0] |= change
+        with pytest.raises(ValueError, match=message):
+            check.behavior(s, run, paths["good"], panels, final=True, **given)
+    assert s.meter.passes == passes
+    s.claim(sum(rendered("fresh").values(), []), "nothing was used up by the refused checks")
+
+
+def test_a_rendered_case_is_known_by_its_prompt_and_older_cases_keep_their_key():
+    case = dict(id="a", turns=["hi"])
+    assert discovery.case_key(case) == discovery.fingerprint(
+        dict(turns=["hi"], system=None, prefix=None, continuations=None)
+    )
+    one, two = dict(case, rendered="x"), dict(case, rendered="y")
+    assert len({discovery.case_key(c) for c in (case, one, two)}) == 3
+    assert discovery.case_key(dict(one, turns=["another label"])) == discovery.case_key(one)
+
+
+class Sampled(Plant):
+    def generate(self, prompts, limit, *, prompt_lengths=None, sampling=None, seeds=None):
+        return super().generate(prompts, limit)
+
+
+def test_intervals_count_questions_and_the_label_reports_sampling(bench):
+    s, _, paths = bench
+    s.meter = Sampled()
+    run = Runner(s, length=1024, temperature=0.8, samples=4)
+    r = behave((s, run, paths), split="final", final=True)
+    shows = r.result["arms"]["adapter"]["shows"]
+    assert (shows["mean"], shows["n"], shows["interval"]) == (1, 20, discovery.wilson(20, 20))
+    assert r.result["counts"]["behavior"] == 20 and r.conditions["sampling"]["samples"] == 4
+    untested = labels.label(s.commons, paths["good"])["not_tested"]
+    assert "sampled replies" not in untested and "greedy replies" in untested
+    greedy = Runner(s, length=1024)
+    behave((s, greedy, paths), "sham", split="other", final=True)
+    untested = labels.label(s.commons, paths["sham"])["not_tested"]
+    assert "sampled replies" in untested and "greedy replies" not in untested

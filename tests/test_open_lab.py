@@ -10,10 +10,6 @@ import pytest
 from aivudu import lab, probe
 from aivudu.resources import digest, fingerprint
 
-# The digests recorded by every inventory made while the files were in examples/.
-CPP = "39f371346fc7b95a381dbf105bf58d660cc0fd588b5d5a28dafba0f110b3a069"
-PY = "2957b5526c8ccaa5d662ece3259774a59b307f1f29154aa06dc07c7f63f011d2"
-
 
 @pytest.fixture
 def machine(tmp_path, monkeypatch):
@@ -47,12 +43,11 @@ def test_a_missing_compiler_is_named(machine, monkeypatch):
     assert "c++" in probe.missing(machine / "m-Q5_K_M.gguf", prefix=machine)[0]
 
 
-def test_the_default_target_keeps_the_identity_of_older_inventories(machine, monkeypatch):
+def test_the_default_target_identifies_the_probe_by_its_source(machine, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="version: 9", stderr=""))
-    assert [digest(p) for p in probe.SOURCES] == [CPP, PY]
     found = lab.target(machine / "m-Q5_K_M.gguf", directory=machine / "commons")
-    old = {"examples/discovery_probe.cpp": CPP, "examples/discovery_probe.py": PY}
-    assert found.measurement == fingerprint(old)
+    code = {f"examples/{p.name}": digest(p) for p in probe.SOURCES}
+    assert len(code) == 2 and found.measurement == fingerprint(code)
 
 
 def test_examples_still_import_the_same_probe(monkeypatch):

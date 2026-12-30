@@ -2,6 +2,7 @@
 
 The client and its C++ source are discovery_probe.py and discovery_probe.cpp beside this file. Their
 contents are part of the identity of saved evidence, so an edit to either makes older inventories stale.
+ResourceMap.history still reads those.
 """
 
 import shutil

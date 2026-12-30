@@ -155,3 +155,32 @@ def test_edits_at_two_sites_keep_their_own_schedules(lab, reply):
     both, exposure = scored(lab, reply, first, second)
     assert np.array_equal(both[:6], one[:6]) and abs(both - one)[6:].max() > 1
     assert [(e.prompt, e.reply) for e in exposure] == [(len(reply[0]), 0), (0, 10)]
+
+
+# Last, because they change the context.
+
+
+def test_a_prompt_over_4096_tokens_is_steered_whole(lab):
+    prompt = lab.encode(
+        chat("Here is a log. " + "The ferry left at nine. " * 900 + "Summarize it."), special=True
+    )
+    assert 4096 < len(prompt) < 8000
+    lab.context(slots=1, length=8192, hooked=True)
+    lab.steer([(SITE, direction(), 20, 0, when.always)])
+    [r] = lab.generate([prompt], 8, prompt_lengths=[len(prompt)])
+    assert r["exposure"][0].prompt == len(prompt)
+
+
+def test_a_seed_repeats_a_reply_beside_other_cases(lab):
+    texts = ("Describe a harbor at dawn.", "Name a color.", "Why do leaves turn red?", "Tell a short joke.")
+    prompts, seeds = [lab.encode(chat(t), special=True) for t in texts], [11, 12, 13, 14]
+    options = dict(sampling=dict(temperature=1.0, top_k=40, top_p=0.95, min_p=0.05))
+    lab.context(slots=4, length=512, hooked=True)
+    lab.steer([])
+    whole = [r["out"] for r in lab.generate(prompts, 24, seeds=seeds, **options)]
+    again = [r["out"] for r in lab.generate(prompts, 24, seeds=seeds, **options)]
+    turned = [r["out"] for r in lab.generate(prompts[::-1], 24, seeds=seeds[::-1], **options)]
+    alone = [
+        lab.generate([p], 24, seeds=[s], **options)[0]["out"] for p, s in zip(prompts, seeds, strict=True)
+    ]
+    assert again == whole and turned[::-1] == whole and alone == whole

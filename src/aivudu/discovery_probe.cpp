@@ -15,6 +15,9 @@
 
 using namespace std;
 
+const int MAX_TOKENS = 8192;               // in one sequence, and so in one batch
+const int MAX_OUTPUTS = 2048;              // scored tokens in one batch. Each reserves a row as wide as the vocabulary
+
 struct Edit { vector<float> v; float add, project; size_t id; };
 struct Row { int track, pos; };            // one token of a batch. A track is one scheduled sequence.
 using Runs = vector<pair<int, int>>;       // positions [start, stop), stop -1 for no end
@@ -109,7 +112,7 @@ bool hook(ggml_tensor * t, bool ask, void * data) {
 struct Batch {
     unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> b;
     llama_context * ctx;
-    int n = 0;
+    int n = 0, outputs = 0;
     vector<Row> at;
     explicit Batch(llama_context * c) : b(llama_batch_ext_init(c), llama_batch_ext_free), ctx(c) {}
     int add(int seq, llama_token id, llama_pos pos, bool logits, int track = 0) {
@@ -117,9 +120,11 @@ struct Batch {
         if (i != n || !llama_batch_ext_set_pos(b.get(), i, &pos) ||
             !llama_batch_ext_set_output_logits(b.get(), i, logits)) throw runtime_error("batch failed");
         at.push_back({track, pos});
+        outputs += logits;
         return n++;
     }
     void run(Hooks & h) {
+        if (outputs > MAX_OUTPUTS) throw runtime_error("too many scored tokens in one batch");
         h.seen.clear();
         h.asked.clear();
         h.steered.clear();
@@ -134,7 +139,7 @@ struct Batch {
 
 vector<llama_token> read_ids() {
     int n;
-    if (!(cin >> n) || n < 1 || n > 8192) throw runtime_error("bad token count");
+    if (!(cin >> n) || n < 1 || n > MAX_TOKENS) throw runtime_error("bad token count");
     vector<llama_token> ids(n);
     for (auto & id : ids) if (!(cin >> id)) throw runtime_error("bad token");
     return ids;
@@ -145,6 +150,17 @@ string read_text(int n) {
     string s(n, '\0');
     if (!cin.read(s.data(), n)) throw runtime_error("short text");
     return s;
+}
+
+using Sampler = unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+// The order of llama-server's default chain, which filters before it applies the temperature.
+Sampler make_sampler(float temperature, int top_k, float top_p, float min_p, uint32_t seed) {
+    Sampler chain(llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
+    for (auto * s : {llama_sampler_init_top_k(top_k), llama_sampler_init_top_p(top_p, 0),
+                     llama_sampler_init_min_p(min_p, 0), llama_sampler_init_temp(temperature),
+                     llama_sampler_init_dist(seed)}) llama_sampler_chain_add(chain.get(), s);
+    return chain;
 }
 
 int main(int argc, char ** argv) try {
@@ -206,7 +222,9 @@ int main(int argc, char ** argv) try {
             ctx.reset();
             auto p = llama_context_default_params();
             p.n_ctx = slots * length;
-            p.n_batch = p.n_ubatch = 2048;
+            // A sequence must fit in one batch, because a split one would be steered only in part.
+            p.n_batch = p.n_ubatch = clamp(length, 2048, MAX_TOKENS);
+            p.n_outputs_max = MAX_OUTPUTS;
             p.n_seq_max = slots;
             p.kv_unified = slots > 1;
             p.n_threads = p.n_threads_batch = 8;
@@ -359,11 +377,16 @@ int main(int argc, char ** argv) try {
             for (auto & v : lp) { for (double x : v) cout << x << ' '; cout << '\n'; }
             emit_rows();
             emit_pushed();
-        } else if (op == "generate") {               // n prompts, greedy, continuous slots
-            int limit;
-            cin >> limit;
+        } else if (op == "generate") {               // limit, sampling, then n of seed and prompt
+            int limit, top_k;
+            float temperature, top_p, min_p;     // temperature 0 is greedy
+            if (!(cin >> limit >> temperature >> top_k >> top_p >> min_p)) throw runtime_error("bad sampling");
             vector<vector<llama_token>> prompts;
+            vector<Sampler> samplers;            // one for each prompt, so that neighbours share no randomness
             for (int i = 0; i < n; ++i) {
+                uint32_t seed;
+                if (!(cin >> seed)) throw runtime_error("bad seed");
+                if (temperature > 0) samplers.push_back(make_sampler(temperature, top_k, top_p, min_p, seed));
                 prompts.push_back(read_ids());
                 if (int(prompts.back().size()) + limit > length) throw runtime_error("context overflow");
             }
@@ -373,8 +396,14 @@ int main(int argc, char ** argv) try {
             vector<vector<llama_token>> out(n);
             vector<int> owner(slots, -1), next(slots), pos(slots);
             int queued = 0, done = 0;
-            auto emit = [&](int s, const float * z) {
-                int id = max_element(z, z + nv) - z, j = owner[s];
+            auto emit = [&](int s, int row) {    // row of the batch that holds the scores
+                const int j = owner[s];
+                int id;
+                if (temperature > 0) id = llama_sampler_sample(samplers[j].get(), ctx.get(), row);
+                else {
+                    const float * z = llama_get_logits_ith(ctx.get(), row);
+                    id = max_element(z, z + nv) - z;
+                }
                 out[j].push_back(id);
                 next[s] = id;
                 if (llama_vocab_is_eog(vocab, id) || int(out[j].size()) == limit) {
@@ -391,14 +420,14 @@ int main(int argc, char ** argv) try {
                     Batch b(ctx.get());
                     for (size_t i = 0; i < ids.size(); ++i) b.add(s, ids[i], i, i + 1 == ids.size(), owner[s]);
                     b.run(h);
-                    emit(s, llama_get_logits_ith(ctx.get(), -1));
+                    emit(s, -1);
                 }
                 Batch b(ctx.get());
                 vector<pair<int, int>> live;
                 for (int s = 0; s < slots; ++s) if (owner[s] >= 0) live.push_back({s, b.add(s, next[s], pos[s]++, true, owner[s])});
                 if (live.empty()) continue;
                 b.run(h);
-                for (auto [s, i] : live) emit(s, llama_get_logits_ith(ctx.get(), i));
+                for (auto [s, i] : live) emit(s, i);
             }
             for (auto & ids : out) {
                 string text;

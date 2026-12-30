@@ -43,6 +43,7 @@ The [task index](docs/tasks.md) lists instruments by goal and symptom. When some
 | Change tone or style | `run.observe`, `s.contrast`, `lab.export` |
 | Keep an edit out of code, copies or messages | `run.fit` |
 | Study the model with reasoning on | `Runner(s, reasoning="low")` |
+| Match a llama.cpp server's prompts and sampling | `rendered`, `Runner(s, temperature=...)`, [guide](docs/tasks.md#reproduce-a-server) |
 | The first words do not change | `run.regions()["opening"]` |
 | Replies loop | `check.loop_start` at several strengths and with the prompt alone |
 | Find which parts of an edit matter | `s.prune` |
@@ -75,7 +76,7 @@ Where feasible, synthesize a reversible LoRA on the frozen checkpoint and verify
 
 ## Local tests and outputs
 
-Run `python -m pytest -q` with the development extras installed. The probe integration requires local Qwen4, llama.cpp and Metal. Enable it with `AIVUDU_PROBE_INTEGRATION=1`. Use fresh output paths under `adapters/` for new builds. Reuse evidence directories only to continue the same investigation.
+Run `python -m pytest -q` with the development extras installed. The probe integration requires local Qwen4, llama.cpp and Metal. Enable it with `AIVUDU_PROBE_INTEGRATION=1`. `AIVUDU_CPU_INTEGRATION=1` compares the probe with `llama-server` on a tiny random model, and needs only llama.cpp. Use fresh output paths under `adapters/` for new builds. Reuse evidence directories only to continue the same investigation.
 
 The [research guide](docs/research.md) explains where to find full reproductions, regeneration of the bundled calibration and the archive checks. Keep this checkout independently installable and testable. Check that new examples run with only their declared inputs.
 

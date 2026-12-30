@@ -928,3 +928,173 @@ def test_a_fit_that_cannot_be_checked_is_refused(tmp_path):
             fitting(tmp_path, **bad)
     with pytest.raises(ValueError, match="guard"):
         fitting(tmp_path, count=2)  # No guarded case is held out
+
+
+# Prompts and sampling as a server gives them
+
+SERVED = (
+    "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n[]<|im_end|>\n"
+    "<|im_start|>system\nBe kind.<|im_end|>\n"
+    "<|im_start|>user\nfirst<|im_end|>\n<|im_start|>assistant\n<think></think>yes<|im_end|>\n"
+    "<|im_start|>user\nlook it up<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call><|im_end|>\n"
+    "<|im_start|>tool\nfound\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+)
+
+
+def test_a_long_context_is_allowed_up_to_what_the_probe_accepts(tmp_path):
+    _, _, run = start(tmp_path, length=8192, slots=1)
+    assert len(run(None, [dict(id="a", turns=["x" * 5000])]).rows) == 1
+    with pytest.raises(ValueError, match="8192"):
+        start(tmp_path, length=8193)
+    _, _, run = start(tmp_path, length=8192)
+    with pytest.raises(ValueError, match="2048"):
+        run(None, [dict(id="a", turns=["x"], continuations=["y" * 2050])])
+
+
+def test_a_rendered_prompt_is_used_as_it_is(tmp_path):
+    _, _, run = start(tmp_path, length=1024)
+    ids, length = run.prompt(dict(id="a", rendered=SERVED, prefix="Sure"))
+    assert bytes(ids).decode() == SERVED + "Sure" and length == len(SERVED)
+    assert not run(None, [dict(id="a", rendered=SERVED)]).reused
+    assert run(None, [dict(id="a", rendered=SERVED, turns=["a label"])]).reused
+
+
+@pytest.mark.parametrize(
+    "case, options, message",
+    [
+        (dict(rendered=SERVED, system="Be kind."), {}, "system"),
+        (dict(rendered=SERVED), dict(reasoning="low"), "ending"),
+        (dict(rendered=SERVED.removesuffix("</think>")), {}, "ending"),
+        (
+            dict(rendered=SERVED.removesuffix("</think>").replace("to off", "to high")),
+            dict(reasoning="low"),
+            "high",
+        ),
+    ],
+)
+def test_a_rendered_prompt_must_match_the_runner(tmp_path, case, options, message):
+    _, _, run = start(tmp_path, length=1024, **options)
+    with pytest.raises(ValueError, match=message):
+        run.prompt(dict(case, id="a"))
+
+
+def test_regions_follow_the_turns_of_each_case(tmp_path):
+    _, _, run = start(tmp_path, length=1024)
+    cases = [
+        dict(id="a", rendered=SERVED),
+        dict(id="b", turns=["one", "two", "three"]),
+        dict(id="c", turns=["hi"]),
+    ]
+    at = run.regions(cases)
+    assert set(at) == {"system", "history", "message", "calls", "opening", "reply"}
+
+    def text(name, i):
+        ids, length = run.prompt(cases[i])
+        return bytes(ids[p] for p in at[name][i].positions(length, length)).decode()
+
+    assert "".join(text(k, 0) for k in ("system", "history", "message", "calls", "opening")) == SERVED
+    assert text("system", 0).endswith("Be kind.<|im_end|>\n") and "yes" in text("history", 0)
+    assert text("message", 0) == "<|im_start|>user\nlook it up<|im_end|>\n" and "found" in text("calls", 0)
+    assert "one" in text("history", 1) and "three" in text("message", 1) and not text("calls", 1)
+    # One turn has the same regions as before, and names no region that every case lacks.
+    alone = run.regions([cases[2]])
+    size = run.prompt(cases[2])[1]
+    assert set(alone) == set(run.regions())
+    for k, schedule in run.regions().items():
+        assert alone[k][0].positions(size, size + 3) == schedule.positions(size, size + 3)
+    with pytest.raises(ValueError, match="user turn"):
+        run.regions([dict(id="a", rendered="<|im_start|>assistant\n<think></think>")])
+
+
+class Dice(Plant):
+    """Replies ON or off by the seed of each case."""
+
+    calls = ()
+
+    def generate(self, prompts, limit, *, prompt_lengths=None, sampling=None, seeds=None):
+        self.calls = [*self.calls, (sampling, seeds)]
+        rows = super().generate(prompts, limit, prompt_lengths=prompt_lengths)
+        return [dict(r, text="ON" if s % 2 else "off") for r, s in zip(rows, seeds, strict=True)]
+
+
+def dice(folder, **options):
+    _, session, _ = start(folder)
+    session.meter = plant = Dice()
+    options = dict(dict(slots=4, length=256, limit=5, temperature=0.8), **options)
+    return plant, session, Runner(session, **options)
+
+
+def test_each_case_and_sample_has_its_own_seed_whatever_its_neighbours(tmp_path):
+    plant, _, run = dice(tmp_path, samples=3, top_k=40, top_p=0.95, min_p=0.05, seed=7)
+    assert run.estimate(None, CASES)["seconds"] == pytest.approx(
+        3 * run.estimate(None, CASES[:1])["seconds"], rel=0.1
+    )
+    whole = run(None, CASES)
+    assert plant.calls[0][0] == dict(temperature=0.8, top_k=40, top_p=0.95, min_p=0.05)
+    seeds = plant.calls[0][1]
+    assert len(set(seeds)) == 9 and all(0 <= s < 0xFFFFFFFF for s in seeds)
+    assert [(c["id"], c["sample"]) for c in whole.cases[:4]] == [("c0", 0), ("c0", 1), ("c0", 2), ("c1", 0)]
+    run(None, CASES[1:])
+    run(push(), CASES)
+    assert plant.calls[1][1] == seeds[3:] and plant.calls[2][1] == seeds
+
+
+def test_every_sampling_setting_is_part_of_the_saved_run(tmp_path):
+    settings = dict(temperature=0.8, top_k=40, top_p=0.95, min_p=0.05, seed=7, samples=2)
+    assert not dice(tmp_path, **settings)[-1](None, CASES).reused
+    assert dice(tmp_path, **settings)[-1](None, CASES).reused
+    for change in (
+        dict(temperature=0.7),
+        dict(top_k=20),
+        dict(top_p=0.9),
+        dict(min_p=0.0),
+        dict(seed=8),
+        dict(samples=3),
+    ):
+        plant, session, run = dice(tmp_path, **(settings | change))
+        done = run(None, CASES)
+        assert not done.reused, change
+    assert session.commons.records[done.id].conditions["sampling"] == settings | change
+    # Greedy runs keep the plain call and ignore the other settings.
+    assert not start(tmp_path)[-1](None, CASES).reused
+    assert start(tmp_path, top_k=40, seed=3)[-1](None, CASES).reused
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [dict(temperature=-1), dict(top_p=0), dict(min_p=2), dict(samples=0), dict(temperature=0, samples=2)],
+)
+def test_sampling_settings_that_cannot_work_are_refused(tmp_path, bad):
+    with pytest.raises(ValueError, match="sampl"):
+        dice(tmp_path, **bad)
+
+
+def test_schedules_by_case_reach_every_sample(tmp_path):
+    _, _, run = dice(tmp_path, samples=2)
+    seen = run(push([when.prompt, when.never, when.prompt_last]), CASES).exposures
+    assert [e.prompt > 0 for [e] in seen] == [True, True, False, False, True, True]
+    assert seen[0] == seen[1]
+
+
+def test_samples_of_one_question_are_not_independent_cases(tmp_path):
+    _, s, run = dice(tmp_path, samples=4)
+    base, pushed = run(None, CASES), run(push(), CASES)
+    r = s.commons.records[s.evaluate(pushed, switched, baseline=base)]
+    assert r.result["counts"] == dict(cases=3, eligible=3, samples=12, paired=3, truncated=12)
+    assert r.conditions["cases"] == 3
+    rows = np.array([switched(c, x) for c, x in zip(base.cases, base.rows, strict=True)])
+    change = rows.reshape(3, 4).mean(1)
+    whole = s.commons.records[s.evaluate(base, switched)]
+    assert whole.result["mean"] == pytest.approx(change.mean())
+    # Screens and removals get one outcome per question.
+    outcomes = run.effect(CASES, switched)("site#0", AXIS, 1.0)
+    assert outcomes == pytest.approx(change.tolist())
+
+
+def test_sampled_replies_can_be_observed_with_their_question(tmp_path):
+    _, _, run = dice(tmp_path, samples=2)
+    said = run(None, CASES)
+    replied = [dict(c, reply=r["text"]) for c, r in zip(said.cases, said.rows, strict=True)]
+    assert run.observe(replied, ["a#0"], where=when.reply)["a#0"].shape[0] == 6
+    with pytest.raises(ValueError, match="unique"):
+        run(None, said.cases)

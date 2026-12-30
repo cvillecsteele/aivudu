@@ -17,20 +17,21 @@ import numpy as np
 
 from . import schedule as _schedule
 from .composition import export_composition
-from .discovery import Session, native_norm
+from .discovery import Session, native_norm, per_case
 from .gguf import read_lora
 from .probe import SOURCES
 from .resources import Evidence, Target, digest, fingerprint
-from .schedule import Exposure, Schedule, always, positions, prompt_last
+from .schedule import Exposure, Schedule, always, never, positions, prompt_last
 from .schedule import reply as reply_tokens
 from .subspaces import fit_reader
 
 # Part of every run's identity, because a change here can change what the model is given.
 CODE = fingerprint([digest(__file__), digest(_schedule.__file__)])
 # Seconds per pass and per token, fitted to the runs of the exit test on one Apple silicon Mac.
-RATES = dict(scored=(0.045, 0.0019), greedy=(0.0025, 0.0041))
+RATES = dict(scored=(0.045, 0.0019), greedy=(0.0025, 0.0041), sampled=(0.0025, 0.0041))
 EFFORTS, CLOSE = ("off", "low", "high", "xhigh"), "</think>"
-MAX_BATCH = 2048  # The probe refuses to steer a sequence that llama.cpp would split.
+MAX_LENGTH, MAX_SCORED = 8192, 2048  # The probe's limits on a sequence, and on scored tokens in one batch
+TURN = "<|im_start|>"
 
 
 def render(turns: Sequence[str], *, system: str = "", reasoning: str = "off") -> str:
@@ -236,7 +237,7 @@ class Run:
 class Runner:
     """Run interventions over cases. Every arm of a comparison should use the same Runner.
 
-    A case needs a unique id and turns. It may add a system message and a prefix, which
+    A case needs a unique id, and turns or rendered. It may add a system message and a prefix, which
     opens the reply. With continuations, a list of texts, each is scored and the row holds
     logp. Otherwise a greedy reply is generated and the row holds text, tokens and stopped.
     Other keys are labels for the assay and do not affect execution.
@@ -244,24 +245,73 @@ class Runner:
     reasoning is the effort in the prompt: off, low, high or xhigh. When it is not off, a generated
     row holds the thinking apart from text, which is empty if the thinking never ended. limit covers
     both. A case may supply its thinking, which then comes before its prefix, reply or continuations.
+
+    rendered is the full prompt text from a server's /apply-template, used as it is. It must end as
+    the reasoning setting requires, and any system message must already be in it.
+
+    A temperature above 0 samples each reply with llama.cpp's samplers, which top_k, top_p and min_p
+    configure. The defaults turn those three off. Each case has its own sampler, seeded from seed and
+    its id, so every arm draws alike. samples repeats each case, and the cases and rows of the Run
+    then hold one entry per reply, told apart by the key sample. Scored cases are not sampled.
+
+    length is the most tokens in one prompt with its reply. Memory grows with slots * length, so use
+    fewer slots for long prompts.
     """
 
-    def __init__(self, session: Session, *, slots=8, length=1024, limit=80, reasoning="off"):
+    def __init__(
+        self,
+        session: Session,
+        *,
+        slots=8,
+        length=1024,
+        limit=80,
+        reasoning="off",
+        temperature=0,
+        top_k=0,
+        top_p=1.0,
+        min_p=0.0,
+        seed=0,
+        samples=1,
+    ):
         if reasoning not in EFFORTS:
             raise ValueError(f"the reasoning effort is one of {', '.join(EFFORTS)}")
-        if not 0 < length <= MAX_BATCH or slots < 1 or limit < 1:
-            raise ValueError(f"length must be at most {MAX_BATCH}, with positive slots and limit")
+        if not (temperature >= 0 and 0 < top_p <= 1 and 0 <= min_p <= 1):
+            raise ValueError("sampling needs temperature >= 0, 0 < top_p <= 1 and 0 <= min_p <= 1")
+        if samples < 1 or (samples > 1 and not temperature):
+            raise ValueError("more than one of samples needs a temperature, because greedy replies are alike")
+        if not 0 < length <= MAX_LENGTH or slots < 1 or limit < 1:
+            raise ValueError(f"length must be at most {MAX_LENGTH}, with positive slots and limit")
         if not session.provenance:
             raise ValueError("the session needs provenance, such as the name of your script")
         self.session, self.lab, self.commons = session, session.meter, session.commons
         self.slots, self.length, self.limit, self.reasoning = slots, length, limit, reasoning
         self.settings = dict(code=CODE, slots=slots, length=length, limit=limit, reasoning=reasoning)
+        self.sampling = None
+        if temperature:
+            self.sampling = dict(
+                temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, samples=samples
+            )
+            self.settings["sampling"] = self.sampling
 
     def prompt(self, case):
         """Token IDs submitted before the reply, and how many of them belong to the prompt."""
-        text = render(case["turns"], system=case.get("system", ""), reasoning=self.reasoning)
-        ids = self.lab.encode(text, special=True)
+        ids = self.lab.encode(self._template(case), special=True)
         return ids + self._thought(case) + self._text(case.get("prefix")), len(ids)
+
+    def _template(self, case):
+        """The prompt text of a case, up to where its reply starts."""
+        if "rendered" not in case:
+            return render(case["turns"], system=case.get("system", ""), reasoning=self.reasoning)
+        text, name = case["rendered"], f"the rendered prompt of case {case['id']}"
+        if case.get("system"):
+            raise ValueError(f"{name} already holds its system message, so give no system")
+        ending = f"{TURN}assistant\n<think>" + (CLOSE if self.reasoning == "off" else "")
+        if not text.endswith(ending):
+            raise ValueError(f"{name} needs the ending {ending!r} when reasoning is {self.reasoning}")
+        effort = re.match(r"<\|im_start\|>system\nReasoning effort is set to (\w+)\.", text)
+        if effort and effort[1] != self.reasoning:
+            raise ValueError(f"{name} sets reasoning to {effort[1]}, but the runner has {self.reasoning}")
+        return text
 
     def _thought(self, case):
         """The end of the thinking, for a case that supplies something after it."""
@@ -269,13 +319,21 @@ class Runner:
             return []
         return self._text(case.get("thinking")) + self.lab.encode(CLOSE, special=True)
 
-    def regions(self, *, system=""):
-        """Schedules that divide a one-turn conversation: system, message, opening and reply.
+    def regions(self, cases=None, *, system=""):
+        """Schedules that divide a conversation: system, message, opening and reply.
 
         opening is the template that starts the assistant's turn. A push there reaches the first
-        word of the reply, which a push on the reply cannot. Give the system message of the cases.
-        With reasoning, reply starts with the thinking. Use schedule.after to skip it.
+        word of the reply, which a push on the reply cannot. With reasoning, reply starts with the
+        thinking. Use schedule.after to skip it.
+
+        Without cases, the schedules fit any one-turn case with this system message. With cases, each
+        name has a list with one schedule per case, and message is the last one from the user. history
+        then holds the turns before it, and calls the tool calls and results after it, if any case has them.
         """
+        if cases is not None:
+            if system:
+                raise ValueError("the cases already say what their system messages are")
+            return self._divide(list(cases))
         head, rest = render([""], system=system, reasoning=self.reasoning).split("<|im_start|>user")
         start = "<|im_start|>assistant" + rest.split("<|im_start|>assistant")[1]
         skip, last = (len(self.lab.encode(t, special=True)) for t in (head, start))
@@ -286,13 +344,32 @@ class Runner:
             reply=reply_tokens,
         )
 
+    def _divide(self, cases):
+        """Regions of each case, from the turns in its prompt."""
+        found = {k: [] for k in ("system", "history", "message", "calls", "opening")}
+        for c in cases:
+            parts = [TURN + p for p in self._template(c).split(TURN)[1:]]
+            users = [i for i, p in enumerate(parts) if p.startswith(f"{TURN}user\n")]
+            if not users:
+                raise ValueError(f"case {c['id']} has no user turn")
+            ids = [self.lab.encode(p, special=True) for p in parts]
+            if sum(ids, []) != self.lab.encode("".join(parts), special=True):
+                raise ValueError(f"the turns of case {c['id']} do not divide its tokens")
+            ends = [0, *np.cumsum([len(x) for x in ids]).tolist()]
+            first, last = users[0], users[-1]
+            edges = [0, ends[first], ends[last], ends[last + 1], ends[-2], ends[-1]]
+            for k, a, b in zip(found, edges[:-1], edges[1:], strict=True):
+                found[k].append(positions(("prompt", a, b)) if a < b else never)
+        found = {k: v for k, v in found.items() if any(s != never for s in v)}
+        return found | dict(reply=[reply_tokens] * len(cases))
+
     def _text(self, text):
         return self.lab.encode(text) if text else []
 
     def _check(self, cases):
         if not cases:
             raise ValueError("at least one case required")
-        if len({c["id"] for c in cases}) != len(cases):
+        if len({(c["id"], c.get("sample")) for c in cases}) != len(cases):
             raise ValueError("case ids must be unique")
 
     def _fits(self, case, size):
@@ -303,6 +380,8 @@ class Runner:
         """Check a request and tokenize it, without running the model."""
         cases, program = list(cases), intervention or Intervention()
         self._check(cases)
+        if len({c["id"] for c in cases}) != len(cases):
+            raise ValueError("case ids must be unique. Give each question once, and set samples")
         scored = ["continuations" in c for c in cases]
         if any(scored) and not all(scored):
             raise ValueError("all or none of the cases may have continuations")
@@ -314,6 +393,8 @@ class Runner:
                 raise ValueError(f"case {c['id']} has an empty continuation")
             if len(alternatives) >= self.slots:
                 raise ValueError(f"case {c['id']} needs {len(alternatives) + 1} slots")
+            if max(map(len, alternatives), default=0) > MAX_SCORED + 1:
+                raise ValueError(f"case {c['id']} has a continuation of over {MAX_SCORED} tokens")
             self._fits(c, len(ids) + (max(map(len, alternatives)) if scored[0] else self.limit))
             thinks = self.reasoning != "off" and not self._thought(c)
             inputs.append(dict(ids=ids, prompt_length=boundary, continuations=alternatives, thinks=thinks))
@@ -322,6 +403,13 @@ class Runner:
                 raise ValueError("expected one schedule per case")
         applied = program.identity() if program.edits or program.adapters else None
         mode = dict(mode="scored") if scored[0] else dict(mode="greedy", limit=self.limit)
+        if self.sampling and not scored[0]:
+            mode = dict(mode="sampled", limit=self.limit, sampling=self.sampling)
+            draws = range(self.sampling["samples"])
+            seeds = [self._seed(c, i) for c in cases for i in draws]
+            inputs = [x for x in inputs for _ in draws]
+            inputs = [dict(x, seed=s) for x, s in zip(inputs, seeds, strict=True)]
+            cases = [dict(c, sample=i) for c in cases for i in draws]
         request = dict(
             operation="run",
             code=CODE,
@@ -331,6 +419,10 @@ class Runner:
             execution=dict(mode, slots=self.slots, length=self.length),
         )
         return cases, program, inputs, request
+
+    def _seed(self, case, sample):
+        """The seed of one reply. It depends on neither the slot, the other cases nor the arm."""
+        return int(fingerprint([self.sampling["seed"], case["id"], sample])[:8], 16) % 0xFFFFFFFF
 
     def estimate(self, intervention=None, cases=(), *, split="discovery"):
         """Model seconds that a run would take, without running it.
@@ -364,7 +456,7 @@ class Runner:
         if known is None:
             scored = request["execution"]["mode"] == "scored"
             results, cost = self.session.measure("run", lambda: self._execute(program, inputs, scored))
-            identity = self._save(request, results, cost, len(cases))
+            identity = self._save(request, results, cost, len({c["id"] for c in cases}))
         else:
             identity, results = known, self._load(known)
         return Run(
@@ -396,7 +488,7 @@ class Runner:
             values = [assay(c, row) for c, row in zip(result.cases, result.rows, strict=True)]
             if None in values:
                 raise ValueError(f"{assay.name} needs a value for every case")
-            return [sign * v for v in values]
+            return [sign * v for v in per_case(result.cases, values)]
 
         return outcomes
 
@@ -417,9 +509,18 @@ class Runner:
                 seen = out["exposure"][longest] if program.edits else []
                 results.append([dict(logp=out["logp"]), [asdict(e) for e in seen]])
         else:
-            self.lab.steer([e.probe() for e in program.edits])
+            edits = [e.probe() for e in program.edits]
+            for i, (*edit, s) in enumerate(edits):
+                if not isinstance(s, Schedule):  # One for each case, and so for each of its samples
+                    edits[i] = *edit, [x for x in s for _ in range(len(inputs) // len(s))]
+            self.lab.steer(edits)
             lengths = [x["prompt_length"] for x in inputs]
-            said = self.lab.generate([x["ids"] for x in inputs], self.limit, prompt_lengths=lengths)
+            options = {}
+            if "seed" in inputs[0]:
+                settings = {k: self.sampling[k] for k in ("temperature", "top_k", "top_p", "min_p")}
+                options = dict(sampling=settings, seeds=[x["seed"] for x in inputs])
+            prompts = [x["ids"] for x in inputs]
+            said = self.lab.generate(prompts, self.limit, prompt_lengths=lengths, **options)
             for x, r in zip(inputs, said, strict=True):
                 row = dict(text=r["text"], tokens=r["out"], stopped=r["stopped"])
                 if x["thinks"]:
@@ -430,12 +531,14 @@ class Runner:
 
     def _log(self, request, cost, count, result, arrays=None):
         edited = request.get("intervention")
+        sampling = request.get("execution", {}).get("sampling")
         identity = self.commons.log(
             Evidence(
                 kind="intervention" if edited else "baseline",
                 status="observational",
                 subject=dict(specification=self.session.specification.name, operation=request["operation"]),
-                conditions=dict(split=request["split"], cases=count),
+                conditions=dict(split=request["split"], cases=count)
+                | (dict(sampling=sampling) if sampling else {}),
                 result=result,
                 provenance=self.session.provenance,
                 intervention=edited,

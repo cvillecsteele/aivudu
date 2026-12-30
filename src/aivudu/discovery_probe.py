@@ -182,11 +182,17 @@ class Lab:
             ]
         return result
 
-    def generate(self, prompts, limit, *, prompt_lengths=None):
-        """Greedy replies. With a schedule, prompt_lengths says where each prompt ends.
+    def generate(self, prompts, limit, *, prompt_lengths=None, sampling=None, seeds=None):
+        """Greedy replies, or sampled ones given sampling and a seed for each prompt.
 
-        Later prompt tokens are a supplied reply opening. Each result then holds one Exposure per edit.
+        sampling is a dictionary of temperature, top_k, top_p and min_p. With a schedule, prompt_lengths
+        says where each prompt ends. Later prompt tokens are a supplied reply opening, and each result
+        then holds one Exposure per edit.
         """
+        if sampling is None:
+            sampling, seeds = dict(temperature=0.0, top_k=0, top_p=1.0, min_p=0.0), [0] * len(prompts)
+        elif seeds is None or len(seeds) != len(prompts) or not all(0 <= s < 0xFFFFFFFF for s in seeds):
+            raise ValueError("sampling needs one seed for each prompt, below 0xFFFFFFFF, which means random")
         t = time.monotonic()
         if self.schedules is not None:
             if prompt_lengths is None or len(prompt_lengths) != len(prompts):
@@ -194,8 +200,11 @@ class Lab:
             if any(not 0 < n <= len(ids) for n, ids in zip(prompt_lengths, prompts, strict=True)):
                 raise ValueError("a prompt length must lie within its prompt")
             plan = self._when(prompt_lengths, range(len(prompts)))
-        body = " ".join(f"{len(ids)} {' '.join(map(str, ids))}" for ids in prompts)
-        self._send(f"generate {len(prompts)} {limit} {body}")
+        body = " ".join(
+            f"{seed} {len(ids)} {' '.join(map(str, ids))}" for seed, ids in zip(seeds, prompts, strict=True)
+        )
+        settings = " ".join(str(sampling[k]) for k in ("temperature", "top_k", "top_p", "min_p"))
+        self._send(f"generate {len(prompts)} {limit} {settings} {body}")
         result = []
         for _ in prompts:
             _, stopped, size = map(int, self._line().split())

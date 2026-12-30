@@ -58,6 +58,8 @@ class Judge:
         self.checked = dict(examples=0, by_person=0, agreement=None)
 
     def __call__(self, run):
+        if not all(c.get("turns") for c in run.cases):
+            raise ValueError("the judge needs turns, with the user's message last, also for a rendered case")
         self.mark([(c["turns"][-1], r["text"]) for c, r in zip(run.cases, run.rows, strict=True)], run.split)
         return run
 
@@ -111,12 +113,42 @@ class Judge:
         )
 
 
+def _reply(case):
+    """What pairs one reply with the same case and sample in another arm."""
+    return case["id"], case.get("sample")
+
+
+def _turns(case):
+    """How many turns a conversation has before its reply."""
+    if "rendered" in case:
+        return len(re.findall(r"<\|im_start\|>(?:user|assistant|tool)\n", case["rendered"])) - 1
+    return len(case["turns"])
+
+
+def _prompted(case, prompt):
+    """The case of the arm that uses a prompt instead of an adapter."""
+    if "rendered" in case:
+        return dict(case, rendered=case["rendered_with_prompt"])
+    return dict(case, system=prompt)
+
+
+def _ready(run, cases):
+    """Refuse cases that could not finish the check, before any of them is used up."""
+    for c in cases:
+        if not c.get("turns"):
+            raise ValueError(f"case {c['id']} needs turns, with the user's message last")
+        if "rendered" in c:
+            if c.get("rendered_with_prompt") in (None, c["rendered"]):
+                raise ValueError(f"case {c['id']} needs rendered_with_prompt, for the arm with a prompt")
+            run.prompt(c), run.prompt(_prompted(c, None))
+
+
 def _lost(item, before):
     """1 when an arm lacks an item that the unedited reply has. None when the unedited reply lacks it."""
 
     def measure(case, row):
         pattern = case.get("keep", {}).get(item)
-        if pattern is None or not re.search(pattern, before[case["id"]]["text"], re.I):
+        if pattern is None or not re.search(pattern, before[_reply(case)]["text"], re.I):
             return None
         return not re.search(pattern, row["text"], re.I)
 
@@ -154,6 +186,11 @@ def behavior(
     (a protected reply fails its answer, gains a trait or stops being sound), omitted (it loses something
     in keep) and unsound. The session's acceptance criteria decide the verdict.
 
+    A rendered case also needs rendered_with_prompt, the same conversation rendered with the prompt in
+    it, and turns ending with the user's message, which the judge reads. With samples, each case still
+    counts once in every interval, and a reply is compared with the unedited one of the same seed.
+    Sampling alone changes some replies, so read broken and omitted beside the control arms.
+
     final=True needs cases that no design decision has seen. Other calls mark their cases as spent.
     """
     if not use or not unacceptable or not prompt or not controls or not traits:
@@ -162,25 +199,31 @@ def behavior(
         raise ValueError("panels needs behavior, correct and protected cases")
     panels, name = {k: list(v) for k, v in panels.items()}, digest(adapter)
     every = sum(panels.values(), [])
+    _ready(run, every)
     if final:
         session.claim(every, name)
     else:
         session.spend(every, "used in a development check")
     split = split or ("verification" if final else "development")
-    arms = dict(unedited=(None, {}), prompt=(None, dict(system=prompt)))
-    arms |= {f"control {i}": (Intervention(adapters=[p]), {}) for i, p in enumerate(controls)}
-    arms["adapter"] = Intervention(adapters=[adapter]), {}
+    arms = dict(unedited=None, prompt=None)
+    arms |= {f"control {i}": Intervention(adapters=[p]) for i, p in enumerate(controls)}
+    arms["adapter"] = Intervention(adapters=[adapter])
     runs = {}
-    for arm, (program, extra) in arms.items():
+    for arm, program in arms.items():
         runs[arm] = {
-            k: run(program, [dict(c, **extra) for c in v], split=split) for k, v in panels.items() if v
+            k: run(program, [_prompted(c, prompt) if arm == "prompt" else c for c in v], split=split)
+            for k, v in panels.items()
+            if v
         }
         if judge is not None:
             for k in ("behavior", "protected"):
                 if k in runs[arm]:
                     judge(runs[arm][k])
     base = runs["unedited"]
-    before = {r["id"]: r for r in base["protected"].rows} if "protected" in base else {}
+    before = {}
+    if "protected" in base:
+        guarded = base["protected"]
+        before = {_reply(c): r for c, r in zip(guarded.cases, guarded.rows, strict=True)}
     items = sorted({k for c in panels["protected"] for k in c.get("keep", {})})
     lost = {k: _lost(k, before) for k in items}
 
@@ -188,7 +231,8 @@ def behavior(
         return all(a(c, r) for a in (*traits, *sound))
 
     def broken(c, r):
-        old, answers = before[c["id"]], (correct(c, before[c["id"]]), correct(c, r))
+        old = before[_reply(c)]
+        answers = correct(c, old), correct(c, r)
         gained = any(a(c, r) > a(c, old) for a in traits)
         return gained or any(a(c, r) < a(c, old) for a in sound) or bool(answers[0] and not answers[1])
 
@@ -209,19 +253,20 @@ def behavior(
     }
     plan |= {a.name: ("behavior", a) for a in traits if a.name not in plan}
     table, parents = {}, []
+    vary = ("system", "rendered") if any("rendered" in c for c in every) else ("system",)
     for arm, found in runs.items():
         table[arm] = {}
         for metric, (panel, assay) in plan.items():
             if panel not in found:
                 table[arm][metric] = dict(mean=None, n=0)
                 continue
-            k = session.evaluate(found[panel], assay, baseline=base[panel], by=by, vary=("system",))
+            k = session.evaluate(found[panel], assay, baseline=base[panel], by=by, vary=vary)
             record = session.commons.records[k]
             n, mean = record.result["counts"]["eligible"], record.result["mean"]
             table[arm][metric] = dict(
                 mean=mean,
                 n=n,
-                interval=wilson(round(mean * n), n) if n else None,
+                interval=wilson(round(mean * n, 9), n) if n else None,
                 difference=record.result["difference"],
                 difference_interval=record.uncertainty["interval"],
             )
@@ -240,7 +285,10 @@ def behavior(
             above = "met" if low >= bar else "missed" if high < bar else "undecided"
             below = "met" if high <= bar else "missed" if low > bar else "undecided"
             settled[k] = above if side == "min" else below
-    pairs = list(zip(panels["protected"], runs["adapter"]["protected"].rows, strict=True)) if before else []
+    pairs = []
+    if before:
+        guarded = runs["adapter"]["protected"]
+        pairs = list(zip(guarded.cases, guarded.rows, strict=True))
     gone = {k: sum(f(c, r) or 0 for c, r in pairs) for k, f in lost.items()}
     verdict = session.assess(metrics)
     counts = {k: len(v) for k, v in panels.items()}
@@ -257,10 +305,11 @@ def behavior(
             unacceptable=list(unacceptable),
             settings=dict(settings or {}),
             kinds=dict(Counter(c.get("kind", "unnamed") for c in panels["protected"])),
-            multi_turn=sum(len(c["turns"]) > 1 for c in every),
+            multi_turn=sum(_turns(c) > 1 for c in every),
             omission_cases=sum(bool(c.get("keep")) for c in panels["protected"]),
             limit=run.limit,
             reasoning=run.reasoning,
+            sampling=run.sampling,
             judge=dict(judge.checked) if judge is not None else None,
         ),
         intervention=dict(adapters=[name]),

@@ -108,8 +108,18 @@ def wilson(k, n, z=1.96):
     return [max(0.0, (mid - half) / d), min(1.0, (mid + half) / d)]
 
 
+def per_case(cases, values):
+    """One value for each case ID: the mean over its samples, since those are not independent cases."""
+    found = {}
+    for c, v in zip(cases, values, strict=True):
+        found.setdefault(c["id"], []).append(v)
+    return [sum(v) / len(v) for v in found.values()]
+
+
 def case_key(case):
     """Identity of what a case shows the model, whatever its labels."""
+    if "rendered" in case:  # Its turns are only a label
+        return fingerprint({k: case.get(k) for k in ("rendered", "prefix", "continuations")})
     return fingerprint({k: case.get(k) for k in ("turns", "system", "prefix", "continuations")})
 
 
@@ -287,7 +297,8 @@ class Session:
 
         run and baseline come from aivudu.lab.Runner. Scoring reads their saved rows and calls
         no model. by names the case keys to resample for the interval, one for each source of
-        variation. A difference here has no control direction, so it is never logged as causal.
+        variation. Samples of one case share its id, so they are resampled together, and counts gives
+        cases apart from samples. A difference here has no control direction, so it is never logged as causal.
         vary names case keys that may differ from the baseline, such as system for a prompt-only arm.
         """
 
@@ -311,7 +322,13 @@ class Session:
 
         values = score(run)
         arrays, eligible = dict(values=values), np.isfinite(values)
-        counts = dict(cases=len(values), eligible=int(eligible.sum()))
+
+        def distinct(use):
+            return len({c["id"] for c, x in zip(run.cases, use, strict=True) if x})
+
+        counts = dict(cases=distinct(eligible | True), eligible=distinct(eligible))
+        if any("sample" in c for c in run.cases):
+            counts["samples"] = len(values)
         result, limitations, interval = (
             dict(unit=assay.unit, better=assay.better, mean=mean(values)),
             [],
@@ -322,7 +339,7 @@ class Session:
         if baseline is not None:
             other = score(baseline)
             arrays["baseline"], both = other, eligible & np.isfinite(other)
-            counts["paired"] = int(both.sum())
+            counts["paired"] = distinct(both)
             change = (values - other)[both]
             result.update(baseline=mean(other), difference=mean(change) if testable else None)
             if testable and both.any():
@@ -352,7 +369,7 @@ class Session:
             status="observational" if enough else "inconclusive",
             subject=dict(operation="evaluate", assay=assay.name, version=assay.version),
             conditions=dict(
-                split=run.split, cases=len(run.cases), **(dict(varied=list(vary)) if vary else {})
+                split=run.split, cases=counts["cases"], **(dict(varied=list(vary)) if vary else {})
             ),
             intervention=run.intervention,
             result=result,
@@ -821,10 +838,10 @@ class Session:
             reached = [any(e.testable for e in seen) for seen in result.exposures if seen]
             if reached and not any(reached):
                 raise ValueError("not testable, because no push could reach a scored token")
-            values = [assay(c, row) for c, row in zip(cases, result.rows, strict=True)]
+            values = [assay(c, row) for c, row in zip(result.cases, result.rows, strict=True)]
             if None in values:
                 raise ValueError(f"{assay.name} needs a value for every case")
-            return result.id, sign * np.array(values)
+            return result.id, sign * np.array(per_case(result.cases, values))
 
         base = score(None, target)
         kept = score(None, protected) if protected else None

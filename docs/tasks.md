@@ -8,6 +8,7 @@ Start from what you want to do or what went wrong. Each entry gives a first call
 | Change the tone or style of replies | [`run.observe`, `s.contrast`, `lab.export`](#change-the-tone-of-replies) |
 | Keep an edit out of code, copies and messages | [`run.fit`](#keep-an-edit-out-of-some-text) |
 | Study the model with reasoning on | [`Runner(..., reasoning="low")`](#turn-reasoning-on) |
+| Give the model exactly what a llama.cpp server gives it | [`rendered`, `Runner(..., temperature=)`](#reproduce-a-server) |
 | Remember something from earlier in the conversation | [`composition.conditional_write`](#remember-an-earlier-event) |
 | Find which parts of an edit matter | [`s.prune`](#find-which-parts-matter) |
 | Compare two adapters, or an adapter with a prompt | [`s.evaluate`](#compare-two-arms-fairly) |
@@ -55,7 +56,8 @@ Name the regions where the edit should act and where it should not. `run.fit` re
 
 ```python
 def replied(cases):  # The unedited replies, which the detector learns from
-    return [dict(c, reply=r["text"]) for c, r in zip(cases, run(None, cases).rows)]
+    said = run(None, cases)
+    return [dict(c, reply=r["text"]) for c, r in zip(said.cases, said.rows)]
 
 talk, kept, at = replied(chat), replied(guard), run.regions()
 never = [schedule.never]
@@ -95,6 +97,37 @@ To act from the first word, include `opening` in the firing rows. For a region t
 `Runner(s, reasoning="low")` sets the effort in the prompt. The choices are `off`, `low`, `high` and `xhigh`. Each row then holds `thinking` apart from `text`, and `limit` covers both. If `text` is empty, the thinking did not finish.
 
 **Limit:** the `reply` region then starts with the thinking. To act only on the answer, give the cases their `thinking` and use `schedule.after(len(q.encode(thinking)) + 1)`. An adapter tested with reasoning off is untested with it on.
+
+## Reproduce a server
+
+Ask the server for the prompt it builds and the settings it samples with, then give both to `Runner`. Tools, system messages and chat history are already in the prompt.
+
+```python
+import json
+import urllib.request
+
+def ask(route, **body):
+    data = json.dumps(body).encode() if body else None
+    with urllib.request.urlopen(f"http://127.0.0.1:8080/{route}", data) as r:
+        return json.load(r)
+
+effort = dict(enable_thinking=False)  # Or dict(reasoning_effort="low"), with Runner(reasoning="low")
+text = ask("apply-template", messages=messages, tools=tools, chat_template_kwargs=effort)["prompt"]
+case = dict(id="ferry", rendered=text, turns=["When is the next ferry?"])  # turns is a label for the judge
+
+given = ask("props")["default_generation_settings"]["params"]
+sampling = {k: given[k] for k in ("temperature", "top_k", "top_p", "min_p")}
+run = Runner(s, slots=1, length=8192, limit=400, samples=4, seed=1, **sampling)
+assert run.prompt(case)[0] == ask("tokenize", content=text)["tokens"]
+
+at = run.regions([case])  # One schedule per case: system, history, message, calls, opening and reply
+```
+
+`length` covers the prompt and the reply, up to 8,192 tokens. Memory grows with `slots * length`, and the working buffers grow with `length` once it passes 2,048, so use one or two slots for long prompts.
+
+For `check.behavior`, also give each case `rendered_with_prompt`, the same conversation with your prompt added to the system message. The check refuses a rendered case without it.
+
+**Limit:** sampled replies do not match the server word for word, so compare rates. A client may override the settings in `/props`, and `Runner` does not apply penalties, DRY, XTC or other samplers, so check that they are off. More samples steady an estimate but do not narrow the intervals of `check.behavior`, which count questions.
 
 ## Remember an earlier event
 

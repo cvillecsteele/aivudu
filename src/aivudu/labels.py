@@ -17,7 +17,6 @@ REMOVAL = "Start the model without this LoRA file. The checkpoint itself is unch
 # Checks that no run here can supply, so they stay untested until the caller reports evidence.
 ELSEWHERE = (
     "rebuilt from scratch",
-    "sampled replies",
     "stock runtime without the probe",
     "other adapters loaded alongside",
 )
@@ -31,6 +30,8 @@ def _checks(final):
     return {
         "reasoning on": effort != "off",
         "reasoning off": bool(final) and effort == "off",
+        "sampled replies": bool(seen.get("sampling")),
+        "greedy replies": bool(final) and not seen.get("sampling"),
         "unseen cases": bool(final),
         "distress messages": bool(seen.get("kinds", {}).get("distress")),
         "important content that must not disappear": bool(seen.get("omission_cases")),
