@@ -33,6 +33,22 @@ Let the evidence guide [mechanism choice](README.md#choose-a-mechanism-from-the-
 
 Aim for enough understanding to predict the effect and estimate the important risks. A response curve may suffice. Record predictions before testing them on fresh cases. Investigate discrepancies between predicted and observed outcomes, including whether the edit changed its own inputs. Stop exploring when another measurement is unlikely to change the design or decision.
 
+## Find an instrument by task
+
+The [task index](docs/tasks.md) lists instruments by goal and symptom. When something goes wrong, use the [failure guide](docs/failures.md) to choose a separating test before a fix.
+
+| Goal or symptom | Start with |
+|---|---|
+| Open the model from any folder | `aivudu.probe.open_lab`, `lab.target(model, directory=...)` |
+| Change tone or style | `run.observe`, `s.contrast`, `lab.export` |
+| Keep an edit out of code, copies or messages | `run.fit` |
+| Study the model with reasoning on | `Runner(s, reasoning="low")` |
+| The first words do not change | `run.regions()["opening"]` |
+| Replies loop | `check.loop_start` at several strengths and with the prompt alone |
+| Find which parts of an edit matter | `s.prune` |
+| Compare with a prompt or another adapter | `s.evaluate(..., vary=("system",))` |
+| Test and hand over an adapter | `check.behavior`, `labels.label` |
+
 ## Use the discovery instruments
 
 - Check [earlier investigations](docs/research.md#discovery-ledger) and the research archive before repeating work. Use [`ResourceMap`](docs/api.md#evidence-in-the-commons) to find and reuse matching observations. Check `applicability(target)` before relying on older evidence. Revalidate relationships after changing the model or installing another mechanism.

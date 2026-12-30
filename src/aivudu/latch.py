@@ -1,4 +1,4 @@
-"""Closed-form one-coordinate latch for the fused Qwen4 Gated DeltaNet layout."""
+"""Store one bit in Qwen4: set it on one event, clear it on another and read it later."""
 
 from dataclasses import dataclass, replace
 

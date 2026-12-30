@@ -1,4 +1,4 @@
-"""Contrastive semantic entry and sparse handoffs in an ordinary output-head LoRA."""
+"""Start a behavior when a request has a certain meaning, in an ordinary output-head LoRA."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace

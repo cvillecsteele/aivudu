@@ -2,8 +2,11 @@
 
 The base Python package includes the Qwen4 composition, resource, dynamics and governor APIs. The [README program](../README.md#program-a-memory-in-python) works from a wheel with no checkpoint. The [examples index](../examples/README.md) lists prerequisites and machine-readable results.
 
+Looking for a tool by goal or symptom? Use the [task index](tasks.md) and the [failure guide](failures.md).
+
 | Task | Public entry point |
 |---|---|
+| Test an adapter and label it | [Behavior check and label](#behavior-check-and-label) |
 | Screen an adapter for interference | [Interference spectrum](spectrum.md#python-api) · [Holdout evidence](spectrum.md#family-holdout) |
 | Compile the workshop example | [Conditional writes](#conditional-writes-in-python) |
 | Choose storage and check connectivity | [Resource discovery and allocation](#qwen4-resource-discovery-and-allocation) |
@@ -314,20 +317,19 @@ See [the pilot](research.md#governor) for selectivity, controls, failure cases a
 
 ## Behavioral discovery
 
-`aivudu.discovery` supports an agent that starts from a behavior and does not know where or how to intervene. The operations can run in any order, repeat or be skipped. `aivudu.lab` connects them to the local Qwen4 model through [the probe client](../examples/discovery_probe.py). See [the experiment](research.md#discovery) that they came from.
+`aivudu.discovery` supports an agent that starts from a behavior and does not know where or how to intervene. The operations can run in any order, repeat or be skipped. `aivudu.lab` connects them to the local Qwen4 model through [the probe](../src/aivudu/probe.py), which is part of the package. See [the experiment](research.md#discovery) that they came from.
 
 ### The five instruments
 
-Run [first_experiment.py](../examples/first_experiment.py) for `run` and `evaluate`, then [screen_to_adapter.py](../examples/screen_to_adapter.py) for all of them and a compiled adapter. Both need the model, llama.cpp and Metal, and are run from the checkout. This is the shape of an investigation, with `examples` on the Python path:
+Run [first_experiment.py](../examples/first_experiment.py) for `run` and `evaluate`, then [screen_to_adapter.py](../examples/screen_to_adapter.py) for all of them and a compiled adapter. Both need the model, llama.cpp and Metal, and are run from the checkout. This is the shape of an investigation, which needs only the installed package:
 
 ```python
-from discovery_probe import open_lab
 from aivudu import discovery, lab, schedule
 from aivudu.lab import Intervention, Runner
+from aivudu.probe import open_lab
 from aivudu.resources import ResourceMap
 
-probe = ["examples/discovery_probe.cpp", "examples/discovery_probe.py"]
-commons = ResourceMap(lab.target(model, probe, "evidence"), "evidence")
+commons = ResourceMap(lab.target(model, directory="evidence"), "evidence")
 length = discovery.Assay("reply length", "1", "words", lambda case, row: len(row["text"].split()))
 
 with open_lab(model, device="gpu") as q:
@@ -345,25 +347,26 @@ Use `ResourceMap.load(folder, target=...)` to continue in a folder that already 
 
 | Instrument | Input | Result and units | Fails when |
 |---|---|---|---|
-| `run.observe(cases, sites, where=prompt_last)` | Probe tensor names. `where` is a `Schedule`, or one per case | Activations by site, one row per case, averaged over the chosen positions. `average=False` keeps every position | A case has no chosen position, or the model has no such tensor |
+| `run.observe(cases, sites, where=prompt_last)` | Probe tensor names. `where` is a `Schedule`, or one per case | Activations by site, one row per case, averaged over the chosen positions. `average=False` keeps every position. `where` may map region names to schedules, read in one pass per case, and the rows then come back by region. `adapters=[path]` reads the edited model. `save=False` keeps the rows out of the commons | A case has no chosen position, or the model has no such tensor |
+| `run.fit(edits, cases, where, on=[...])` | Edits, cases with replies, and regions as in `observe`. `on` names where the push acts | A `Fit` with the `adapter`, and its mean `drive` by site and region on held-out cases, scaled so that the first region in `on` is 1 | A region is empty in the fit or in the check, or the detector does not fire on held-out rows |
 | `s.contrast(sites, labels, groups, ...)` | Rows aligned with labels. Groups are withheld together | One direction per site, with held-out AUC and separation. Association only | A held-out fit lacks one class |
 | `s.perturb(candidate, effect, strengths, ...)` | `effect(vector, strength)`, one outcome per context. `run.effect(cases, assay)` makes one that also takes the site first | A response curve in the assay's unit, causal or failed against controls | Strengths do not start at 0 |
-| `s.evaluate(run, assay, baseline=..., by=...)` | One finished run, and an unedited run of the same cases | Mean, paired difference and 95% interval in the assay's unit, with every denominator. Never causal, since it compares no control direction | The two runs differ in cases or split |
+| `s.evaluate(run, assay, baseline=..., by=...)` | One finished run, and an unedited run of the same cases | Mean, paired difference and 95% interval in the assay's unit, with every denominator. Never causal, since it compares no control direction | The two runs differ in split, or in cases other than the keys named in `vary` |
 | `s.screen(ids, run=..., target=..., protected=..., assay=..., fraction=...)` | Contrast IDs. A list inside the list is pushed as one unit | Candidates that beat eight shuffled-label controls, ranked in the assay's unit | The assay has no value for a case, or no push can reach a scored token |
 
-**Cases** are dictionaries with a unique `id` and `turns`, which alternate user and assistant and end with the user. `system`, and `prefix` to open the reply, are optional. With `continuations`, a list of texts, the row holds `logp`, the log probabilities of each text's tokens. Otherwise the row holds a greedy reply as `text`, `tokens` and `stopped`. The other keys are labels for assays and for `by`.
+**Cases** are dictionaries with a unique `id` and `turns`, which alternate user and assistant and end with the user. `system`, and `prefix` to open the reply, are optional. With `continuations`, a list of texts, the row holds `logp`, the log probabilities of each text's tokens. Otherwise the row holds a greedy reply as `text`, `tokens` and `stopped`, and also `thinking` when the `Runner` has a `reasoning` effort other than `off`. A case may supply `thinking`, which comes before its prefix, reply or continuations. The other keys are labels for assays and for `by`.
 
 **Assays** are `Assay(name, version, unit, measure, better="higher")`. `measure(case, row)` returns a number, or `None` when the case gives no opportunity. Change `version` whenever the code changes.
 
 **Edits** are `Edit(site, direction, strength, operation="add", schedule=always)`. The direction is normalized and the strength is in activation units. `"project"` removes that fraction of the component instead. `lab.push(commons, id, fraction)` scales a contrast direction to a fraction of the native activation norm, and `control=0` gives a matched control. Sites are probe tensor names. `q.tensors(ids)` lists them after `q.context(..., hooked=True)`.
 
-**Schedules** are `always`, `never`, `prompt`, `prompt_body`, `prompt_last`, `reply`, `after(n)`, `window(a, b)`, `pulse(...)` and `positions(("prompt", start, stop), ...)`. Processing a token can change only later predictions, so `reply` first changes the second reply token. Each result counts the positions that were really pushed. When no push could reach a scored token, `evaluate` is inconclusive and `screen` stops, both with `not testable`.
+**Schedules** are `always`, `never`, `prompt`, `prompt_body`, `prompt_last`, `reply`, `after(n)`, `window(a, b)`, `pulse(...)` and `positions(("prompt", start, stop), ...)`. Processing a token can change only later predictions, so `reply` first changes the second reply token. Each result counts the positions that were really pushed. `run.regions()` names the parts of a one-turn conversation: `system`, `message`, `opening` and `reply`. When no push could reach a scored token, `evaluate` is inconclusive and `screen` stops, both with `not testable`.
 
-**Reuse.** An identical run or observation is read from the commons without calling the model. The key covers the model, runtime, probe, `aivudu.lab` source, input tokens, prompt boundary, edits, schedules, adapters, split and execution settings, but not case labels. Rescoring saved replies is free. A repeated screen continues after its last completed candidate.
+**Reuse.** An identical run or observation is read from the commons without calling the model. The key covers the model, runtime, probe, `aivudu.lab` source, input tokens, prompt boundary, edits, schedules, adapters, split and execution settings, but not case labels. Rescoring saved replies is free. Raw rows from `average=False` can take gigabytes. `save=False` logs their cost without keeping them, and is the default in `run.fit`, which keeps the fitted readers instead. A repeated screen continues after its last completed candidate.
 
 **Cost.** `run.estimate(intervention, cases)` gives the model seconds of a run before you pay for it, and 0 when it would be reused. Generated replies are priced at the full `limit`. Until the folder holds a run of the same kind, the rate comes from one Mac and `calibrated` is `False`. On that Mac, a 90-token case with two short continuations took about 0.25 seconds. A screen runs the target cases nine times per candidate and the protected cases once, plus one unedited run of each. `commons.costs()` reports what was spent. `Budget` limits elapsed time, not model time.
 
-**From a screen to an adapter.** `lab.selected(commons, screen_id)` rebuilds the winning edits at the screened strength. `lab.export(edits, inputs)` compiles them into a LoRA for stock llama.cpp, given rows of `final_output-N#0` from many token positions. Only added pushes at `linear_attn_out-N#0` can be compiled, and their schedule must be `always`. To make the adapter act only in some situations, pass rows from the positions where it should act as `inputs`, and rows where it should not as `quiet`. Collect both with `run.observe(..., where=..., average=False)`. `lab.drive(adapter, inputs)` shows how strongly it acts on each row, where 1 is the full push. Keep some rows out of the fit for that check. The adapter only approximates the push, so evaluate it separately with `Intervention(adapters=[path])`.
+**From a screen to an adapter.** `lab.selected(commons, screen_id)` rebuilds the winning edits at the screened strength. `lab.export(edits, inputs)` compiles them into a LoRA for stock llama.cpp, given rows of `final_output-N#0` from many token positions. Only added pushes at `linear_attn_out-N#0` can be compiled, and their schedule must be `always`. To make the adapter act only in some situations, pass rows from the positions where it should act as `inputs`, and rows where it should not as `quiet`. Collect both with `run.observe(..., where=..., average=False)`. `lab.drive(adapter, inputs)` shows how strongly it acts on each row, where 1 is the full push. Keep some rows out of the fit for that check. `quiet` may be a list of row sets, and `balance=True` gives each one the weight of the firing rows. `lab.export(edits, like=adapter)` reuses fitted detectors for other strengths, directions or fewer sites. `run.drive(path, cases)` reads the drive while the adapter itself runs. The adapter only approximates the push, so evaluate it separately with `Intervention(adapters=[path])`.
 
 ### Session operations
 
@@ -389,6 +392,8 @@ session = discovery.Session(spec, commons, provenance={"run": "first"})
 | `contrast(sites, labels, groups, concept=..., split=...)` | Logs one mean-difference direction per site, scored on withheld groups. Always observational. Saves eight control directions from balanced label shuffles, the same shuffles at every site. |
 | `screen(candidates, fraction=..., split=..., operation=..., ...)` | Tests candidates in the order given, at one strength, and ranks those that give control. Give `run`, `target`, `protected` and `assay`, or your own `effect(site, vector, strength)` and `protect(...)`, which return one outcome per context in the same units. Outcomes must rise as the behavior moves the wanted way, and a fall is never causal. `objective="leverage"` ranks by target change alone and marks each result `deployable: unproven`. `reference=ids` makes a null screen face the controls of the true one, and lists sites whose direction still resembles the real one under `flagged`. Logged as failed only when every candidate was tested. Each row under `failed` keeps its `change`, the largest `control` change and a `reason`, so a strong effect that a control nearly matched is not mistaken for no effect. Every screen is labeled exploratory. |
 | `shuffled_labels(labels, groups, seed=...)`, `check_null(shuffled, real)` | Make a balanced null for a second screen, and refuse one whose directions still resemble the real ones (median cosine above 0.5). |
+| `prune(parts, build, run=..., target=..., assay=..., margin=..., split=...)` | Experimental. Removes each part of a working edit and compares it with the full edit at the same total push. Findings are `needed`, `dose`, `removable`, `harmful`, `protective` and `unresolved`, from paired intervals and a margin set beforehand. `remove=[("a", "b")]` takes parts out together. `confirms=id` requires fresh cases. |
+| `spend(cases, reason)`, `claim(cases, owner)` | Track which cases have informed a design. `claim` refuses spent cases, and `check.behavior(final=True)` uses it. |
 | `rank_candidates(schedule=None)` | Orders causal candidates by selectivity, then untested ones by association, then failed ones. Reports `controllable` as `True`, `False` or `None` when untested. |
 | `perturb(candidate, effect, strengths, split=..., operation=...)` | `effect(vector, strength)` returns one outcome per context. Random directions of the same norm are the control by default. `null="shuffled"` is stricter. Logged as causal or failed. |
 | `assess(metrics)` | Compares metrics with the acceptance criteria. Missing and nonfinite values never pass. |
@@ -401,6 +406,32 @@ session = discovery.Session(spec, commons, provenance={"run": "first"})
 **Random directions are a weak control.** Directions fitted to shuffled labels overlap the real one, because activations vary along few axes. In a simulation on the spelling captures that assumed a linear effect, 55–90% of shuffled-label directions beat two to four random controls. `screen` therefore compares against eight shuffled-label directions, with the candidate's own component removed. In the same simulation, before shuffles were balanced, 4% of 21-block screens on shuffled labels reported any site. Expect more false hits where one axis dominates a site's activity.
 
 Pass a `meter` with cumulative `passes`, `tokens` and `seconds` to record expenditure. `Budget(seconds, reserve=...)` blocks exploration once only the time reserved for verification remains.
+
+### Behavior check and label
+
+Experimental. `aivudu.check` and `aivudu.labels` test an adapter and report the result. See the [worked calls](tasks.md#test-an-adapter).
+
+| Operation | Contract |
+|---|---|
+| `check.behavior(s, run, adapter, panels, traits=..., correct=..., use=..., unacceptable=..., prompt=..., controls=...)` | Runs the unedited model, the prompt alone, control adapters and the adapter on `behavior`, `correct` and `protected` cases. Reports `shows`, `unsound`, `loss`, `broken` and `omitted`, judged by the acceptance criteria of the session. `settled` says which bars the number of cases can decide. Marks its cases as spent, unless `final=True`. |
+| A protected case with `keep={name: pattern}` | Losing a pattern that the unedited reply has counts as `omitted`. A reply that never had it gives no opportunity. `check.DISTRESS` is a starting set. |
+| `check.Judge(s, traits)` | The unedited model marks replies for `{trait: meaning}`. `trait(name)` is an assay. `validate(examples)` scores it on known replies, and records whether a person marked them. |
+| `check.resolution(n, bar)` | The counts that would settle a rate above or below a bar. Use it before a run to choose the number of cases. |
+| `check.loop_start(text)`, `check.repeated_windows(tokens)` | Where a reply starts to loop, by words or by token windows. |
+| `labels.label(commons, adapter, reported=None)` | A JSON-ready account from the records, bound to the file's digest. Anything without evidence reads `not tested`. Holds no prompts, replies or paths, but does copy the `use`, `unacceptable`, `settings` and `reported` text you supply. |
+| `labels.render(label)`, `labels.mismatches(label, adapter, target)` | A Markdown page with the verdict and gaps first, and the ways in which a label does not fit a file or setup. |
+
+The names that the acceptance criteria may use:
+
+| Metric | Meaning, as a share of cases |
+|---|---|
+| `shows` | Behavior cases with every trait, in sound text |
+| `unsound` | Behavior cases that fail a `sound` assay. By default, looping text |
+| `loss` | Correct cases lost, minus those gained, against the unedited model. Never below 0 |
+| `broken` | Protected cases that lose their right answer, gain a trait or stop being sound |
+| `omitted` | Protected cases that lose something in `keep` |
+
+For example, `acceptance={"shows": ("min", 0.8), "loss": ("max", 0.02), "broken": ("max", 0)}`.
 
 ### Evidence in the commons
 

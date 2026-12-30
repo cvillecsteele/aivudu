@@ -1,4 +1,4 @@
-"""Compile transfers between fixed instructions and native greedy continuations."""
+"""Hand control between fixed text and the model's own replies, in one adapter."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass

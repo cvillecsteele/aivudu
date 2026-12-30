@@ -6,7 +6,7 @@ Aivudu helps an AI agent discover how to change a pretrained model’s behavior 
 
 The Qwen4 memory examples build reversible adapters without gradient training. Once built, they run locally in stock llama.cpp. The base checkpoint stays unchanged, and the investigating agent has no role at inference time.
 
-[Quickstart](#quickstart) · [Investigate a behavior](#investigate-a-behavior) · [Run an adapter](docs/running.md) · [Evidence and limits](#current-state) · [Examples](examples/README.md) · [API](docs/api.md) · [Agent guide](AGENTS.md) · [Vision](docs/vision.md) · [Research and evidence](docs/research.md)
+[Quickstart](#quickstart) · [Investigate a behavior](#investigate-a-behavior) · [Run an adapter](docs/running.md) · [Evidence and limits](#current-state) · [Examples](examples/README.md) · [Find a tool](docs/tasks.md) · [API](docs/api.md) · [Agent guide](AGENTS.md) · [Vision](docs/vision.md) · [Research and evidence](docs/research.md)
 
 ## Why a cognitive ecology?
 
@@ -267,7 +267,8 @@ Aivudu combines activation observation, analytical synthesis, counterfactual rep
 
 | Task | Implementation | Entry points |
 |---|---|---|
-| Observe, perturb and evaluate a behavior | [Discovery instruments](docs/api.md#the-five-instruments) | `lab.Runner`, `observe`, `contrast`, `perturb`, `screen`, `evaluate`, `lab.export` |
+| Observe, perturb and evaluate a behavior | [Discovery instruments](docs/api.md#the-five-instruments) | `lab.Runner`, `observe`, `contrast`, `perturb`, `screen`, `prune`, `evaluate`, `fit`, `lab.export` |
+| Test an adapter and label it | [Behavior check and label](docs/api.md#behavior-check-and-label) | `check.behavior`, `check.Judge`, `labels.label` |
 | Check interference and composition | [Spectrum API and results](docs/spectrum.md) | `InterferenceSpectrum`, `Case`, `StateCheck`, `baseline`, `assess`, `composition` |
 | Discover how to change a behavior | [Discovery API](docs/api.md#behavioral-discovery) | `Specification`, `Session`, `Budget`, `Evidence` |
 | Protect native behavior and track subspace capacity | [Subspace API](docs/api.md#protected-synthesis-and-subspace-capacity) | `Subspace`, `fit_reader`, `ResourceMap.reserve`, `occupied`, `capacity` |

@@ -1,4 +1,4 @@
-"""Activation subspaces and protected closed-form readers for low-rank projection edits.
+"""Fit a detector that fires on some activations and stays quiet on others.
 
 An edit B @ A leaves a projection's output unchanged on every input x with A @ x = 0.
 That local statement is all a hard constraint guarantees. Unseen inputs, other

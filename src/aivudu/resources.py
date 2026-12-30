@@ -1,4 +1,4 @@
-"""Checkpoint-bound empirical resources. All operations here run during construction."""
+"""Keep and reuse evidence about one checkpoint, and track which parts of it are in use."""
 
 import hashlib
 import json

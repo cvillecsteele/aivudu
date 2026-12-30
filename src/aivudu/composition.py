@@ -1,4 +1,4 @@
-"""Analytical composition of Qwen4 register projections."""
+"""Combine several Qwen4 adapters into one, or let one stored bit control another."""
 
 from collections import defaultdict
 from dataclasses import dataclass, replace

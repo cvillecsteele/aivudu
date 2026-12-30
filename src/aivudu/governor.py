@@ -1,4 +1,6 @@
-"""Construction-time diagnostics and continuous control in existing Qwen4 projections.
+"""Count repetition, compare classes of tokens, and build a continuous governor in Qwen4.
+
+repeated_windows finds repeated token windows and pair_auc compares two classes of scores.
 
 The evidence label is supplied by the investigator. A reader score is neither
 a probability of correctness nor an intrinsic measure of progress.

@@ -1,4 +1,4 @@
-"""Construction-only specifications and token-time models for engineered dynamics."""
+"""Specify state that accumulates, decays, inhibits or amplifies, and predict its course."""
 
 import math
 from dataclasses import dataclass
