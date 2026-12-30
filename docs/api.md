@@ -13,6 +13,8 @@ Looking for a tool by goal or symptom? Use the [task index](tasks.md) and the [f
 | Specify, compose and evaluate continuous state | [Dynamical primitives](#dynamical-primitives) |
 | Measure an internal signal and compile a leaky gate | [Reasoning governor](#reasoning-governor) |
 | Observe and scale individual heads and experts | [Component branches](#component-branches) |
+| Replace a component output and repeat edits over time | [Donor transfer](#transfer-a-write-across-contexts) · [Multiple tokens](#intervene-at-multiple-supplied-tokens) |
+| Test joint effects against active controls | [Matched comparisons](#compare-matched-peers-and-joint-effects) |
 | Find out how to change a behavior | [Behavioral discovery](#behavioral-discovery) |
 | Edit an MLX model | [Decision](#1-define-the-decision) · [Writer](#2-choose-a-writer) · [Sequence](#3-track-an-ordered-sequence) · [Export](#6-export-replay-and-evaluate) |
 
@@ -352,7 +354,7 @@ Use `ResourceMap.load(folder, target=...)` to continue in a folder that already 
 | `run.fit(edits, cases, where, on=[...])` | Edits, cases with replies, and regions as in `observe`. `on` names where the push acts | A `Fit` with the `adapter`, and its mean `drive` by site and region on held-out cases, scaled so that the first region in `on` is 1 | A region is empty in the fit or in the check, or the detector does not fire on held-out rows |
 | `s.contrast(sites, labels, groups, ...)` | Rows aligned with labels. Groups are withheld together | One direction per site, with held-out AUC and separation. Association only | A held-out fit lacks one class |
 | `s.perturb(candidate, effect, strengths, ...)` | `effect(vector, strength)`, one outcome per context. `run.effect(cases, assay)` makes one that also takes the site first | A response curve in the assay's unit, causal or failed against controls | Strengths do not start at 0 |
-| `s.evaluate(run, assay, baseline=..., by=...)` | One finished run, and an unedited run of the same cases | Mean, paired difference and 95% interval in the assay's unit, with every denominator. Never causal, since it compares no control direction | The runs differ in data split, prefill boundary or case fields outside `vary` |
+| `s.evaluate(run, assay, baseline=..., by=...)` | One finished run, and an unedited run of the same cases | Mean, paired difference and 95% interval in the assay's unit, with every denominator. Never causal, since it compares no control direction | The runs differ in data split, prefill boundary, observed component positions or case fields outside `vary` |
 | `s.screen(ids, run=..., target=..., protected=..., assay=..., fraction=...)` | Contrast IDs. A list inside the list is pushed as one unit | Candidates that beat eight shuffled-label controls, ranked in the assay's unit | The assay has no value for a case, or no push can reach a scored token |
 
 **Cases** are dictionaries with a unique `id` and `turns`, which alternate user and assistant and end with the user. `system`, and `prefix` to open the reply, are optional. A case may give `rendered` instead, the full prompt text from a server's `/apply-template`, which is [used as it is](tasks.md#reproduce-a-server). With `continuations`, a list of texts, the row holds `logp`, the log probabilities of each text's tokens. Otherwise the row holds a reply, greedy unless the `Runner` has a `temperature`, as `text`, `tokens` and `stopped`, and also `thinking` when the `Runner` has a `reasoning` effort other than `off`. A case may supply `thinking`, which comes before its prefix, reply or continuations. The other keys are labels for assays and for `by`.
@@ -400,17 +402,83 @@ The second routed expert is an exploratory choice. For a fixed hypothesis, pass 
 
 | Address | Signal changed at the chosen token |
 |---|---|
-| `c.expert(layer, id)` | One of 256 local IDs. Multiply its already weighted output before the eight writes are summed. Leave selection, other weights and the shared expert alone. |
+| `c.expert(layer, id)` | One of 256 local IDs. Scale or replace its already weighted output before the eight writes are summed. Leave selection, other weights and the shared expert alone. |
 | `c.shared(layer)` | The gated shared expert contribution. |
 | `c.head(layer, index)` | One gated head before output projection. In runtime order, layers 3, 7, …, 39 have 16 query heads of width 256. Other layers have 32 recurrent value heads of width 128. This leaves the head's recurrent update intact. |
 
-- **Readouts.** Edited layers are included automatically. Each layer reports all heads, the shared expert and selected experts. `base.at(24).writes[a]` gives `slot`, router `weight` where applicable, `scale`, pre-edit L2 `norm`, post-edit `after` and L2 change `delta`. `vectors=True` retains pre-edit vectors in memory. Native hooks check the edited row by readback. Python checks that the eight contributions after scaling reconstruct the routed sum.
+- **Readouts.** Edited layers are included automatically. Each layer reports all heads, the shared expert and selected experts. `base.at(24).writes[a]` gives `slot`, router `weight` where applicable, `scale`, pre-edit L2 `norm`, post-edit `after` and L2 change `delta`. `vectors=True` retains pre-edit vectors in memory. Native hooks check the edited row by readback. Python checks that the eight contributions after editing reconstruct the routed sum.
 - **Timing.** `watch` observes layers at the edit position. `later={h.position + 1: [24, 27]}` additionally observes the next supplied token if present, for example with `case["prefix"] = "11"`. Read with `arm.at(27, position=h.position + 1)`. Positions are absolute and zero-based. Layer 39 requires the last supplied token. At most 256 position/layer pairs per branch. `differences` returns route additions and removals and paired changes in weight and post-edit norm at common observations. Generated continuations are separate.
-- **Results.** `best` and `logp` refer to the next token after **all** supplied input. `generate=True` includes greedy output up to `run.limit`. Use `session.evaluate(joint.run, assay, baseline=base.run)` on a matched pair. The assay sees `best`, `next_logp` and, for generation, the ordinary reply fields. A requested site is `changed`, `identity`, `unrouted` or `zero dose`. An unrouted ID has no write and contributes no pushed token. An unchanged reply after a real dose can still hide rerouting.
+- **Results.** `best` and `logp` refer to the next token after **all** supplied input. `generate=True` includes greedy output up to `run.limit`. Use `session.evaluate(joint.run, assay, baseline=base.run)` on a matched pair. The assay sees `best`, `next_logp` and, for generation, the ordinary reply fields. Scale edits report `changed`, `identity`, `unrouted` or `zero dose`. [Donor edits](#transfer-a-write-across-contexts) can also report `identical` or `replaced`. An unrouted ID has no write and contributes no pushed token. An unchanged reply after a real dose can still hide rerouting.
 - **Reuse.** `restore` is the default inside an explicitly opened history. `h.position` tokens are prepared once and restored before every arm. `h.snapshot_bytes` counts saved sequence bytes. The default cap is 512 MiB. An overrun fails. To skip snapshot creation, use `max_bytes=0` and request `mode="full"` or `mode="split"`. The probe is reserved until context exit. Each arm is freshly evaluated, so `arm.run.reused` stays false. `arm.reused_tokens` and the parent-linked commons records distinguish prefix cost, branch cost and observations. The commons stores summaries and requested outputs. It omits raw vectors and runtime snapshots.
-- **Fidelity.** `split` starts empty and prefills up to the same boundary. `full` starts empty and processes the supplied input together. `mismatches` compares the same request under two modes, checking routing order, exposure, best token, generated IDs and stop, selected log probabilities within 0.0001 nats, weights, norms and optional vector L2 errors within the larger of 0.000001 absolute and 0.00001 relative. If `check` is nonempty, stop using that restore configuration. If `drift` is nonempty, rerun all decision arms with `full` before drawing conclusions about ordinary execution. Paired evaluation rejects different prefill boundaries.
+- **Fidelity.** `split` starts empty and prefills up to the same boundary. `full` starts empty and processes the supplied input together. `mismatches` compares the same request under two modes, checking routing order, exposure, best token, generated IDs and stop, selected log probabilities within 0.0001 nats, weights, norms and optional vector L2 errors within the larger of 0.000001 absolute and 0.00001 relative. If `check` is nonempty, stop using that restore configuration. If `drift` is nonempty, rerun all decision arms with `full` before drawing conclusions about ordinary execution. Paired evaluation and branch differences require matching prefill boundaries and observation plans. Include every edited layer and token in the baseline as well.
 
-Pass the same `device` to `lab.target` and `probe.open_lab` so that the evidence records the backend used. The former defaults to `"gpu"` (Metal) and the latter to `"cpu"`. The [runnable example](../examples/component_branches.py) and [validation record](demiurge/components.md) show the limits of the split experiment. Sampling, multi-token alternative scoring, donor replacement and edits during free generation are outside this API.
+Pass the same `device` to `lab.target` and `probe.open_lab` so that the evidence records the backend used. The former defaults to `"gpu"` (Metal) and the latter to `"cpu"`. The [runnable example](../examples/component_branches.py) and [validation record](demiurge/components.md) show the limits of the split experiment. Sampling, multi-token alternative scoring and edits during free generation are outside this API.
+
+
+### Transfer a write across contexts
+
+Use the same Runner and commons for both cases. Here `run` is the [Runner above](#the-five-instruments). This example aligns the final prompt token in each case. It keeps the complete pre-edit output of one recurrent value head and substitutes it during the recipient's computation.
+
+```python
+from aivudu import components as c, discovery
+
+a, b = c.head(24, 5), c.head(27, 2)
+source = dict(id="smaller", turns=["Which is smaller, 11 or 3?"])
+target = dict(id="larger", turns=["Which is larger, 11 or 3?"])
+token = run.lab.encode("11")[0]
+opts = dict(mode="full", watch=[24, 27, 39], tokens=[token], generate=True, vectors=True)
+
+with run.history(source, max_bytes=0) as h:
+    donor = h.branch(**opts).donor(a)
+
+with run.history(target, max_bytes=0) as h:
+    base = h.branch(**opts)
+    sham = h.branch({a: base.donor(a)}, **opts)
+    changed = h.branch({a: donor}, **opts)
+    assert not sham.mismatches(base, check_intervention=False)
+    delta = changed.logp[token] - base.logp[token]
+```
+
+- `branch.donor(site, position=...)` takes a copy of the vector before that site's own edit. The source branch must have observed it with `vectors=True`. The default position is the history boundary. The caller chooses which source and recipient tokens correspond. Other earlier edits can affect the source vector.
+- The same component address must exist on both sides. A routed expert supplies its complete weighted write. The recipient keeps its own router selection and weight metadata. The donor vector already includes the source weight. If the recipient does not select that ID, the edit is `unrouted`. A missing source raises an error.
+- A replacement has `scale=None` and status `replaced` or `identical`. It changes an output write. The recurrent state update for that head has already happened. To check a self-replacement, `check_intervention=False` ignores the deliberate difference in action descriptions and still compares the observed results.
+- The source run becomes an evidence parent. Aivudu checks the recorded vector digest, target, code, adapters, context length, reasoning setting and full versus split prefill. Verification donors cannot feed discovery. Keep vectors local. Digests in the inventory cannot recreate a donor.
+
+### Intervene at multiple supplied tokens
+
+Using `target` and head `a` from the [transfer example](#transfer-a-write-across-contexts), use `events` to map absolute positions to the same site-to-action mappings accepted by `branch`. The initial mapping is shorthand for edits at `h.position`. Earlier positions, duplicate addresses at one position and edits beyond the supplied sequence are rejected. Different layers and times follow model execution order.
+
+```python
+with run.history(dict(target, prefix="11")) as h:
+    p = h.position
+    observe = dict(watch=[24], later={p + 1: [24], p + 2: [24, 27]}, vectors=True)
+    clean = h.branch(**observe)
+    arm = h.branch({a: 0}, events={p + 1: {a: clean.donor(a), c.shared(24): 0.5}}, **observe)
+    second = arm.events[p + 1, a]
+    downstream = arm.differences(clean)[p + 2, 27]
+```
+
+Qwen4 tokenizes “11” as two supplied digits here. `arm.events` maps each edited (position, component) pair to its status. `arm.exposure` covers the history boundary only. `arm.run.exposures[0]` tracks one entry per edit in position then component order. The last supplied token in this example is observed without another edit. Growing a free-running continuation does not schedule additional edits.
+
+### Compare matched peers and joint effects
+
+Reuse the two heads, recipient case, token and options from the [transfer example](#transfer-a-write-across-contexts). Check `panel.report["status"]` and the peer effects before interpreting the interaction.
+
+```python
+assay = discovery.Assay("first digit", "1", "nats", lambda case, row: row["next_logp"][token])
+with run.history(target, max_bytes=0) as h:
+    panel = h.compare({a: 0, b: 0}, assay, peers=1, norm_tolerance=0.5, seed=7, **opts)
+    strongest = panel.base.at(24).ranked("expert")[0]
+    interaction = panel.report["interaction"]
+```
+
+`ranked(kind)` orders observed writes by descending pre-edit L2 norm, breaking ties by component ID. This ranks magnitude within one kind. The assay establishes the outcome scale.
+
+`compare` accepts one or more scales in [0, 1) at the history boundary. It runs a baseline, scale-1 sham, individual edits, all edits together, each leave-one-out set and the selected peers. Identical arms within the comparison execute once. For two sites this costs five branches plus controls. A comparison of three or more sites costs up to 3 + twice the number of sites plus controls. Each branch uses the same observation plan. Inspect the branches through `panel.base`, `panel.sham`, `panel.singles[site]`, `panel.joint`, `panel.without[site]` and `panel.controls[site]`.
+
+For each target, controls use the same scale and distinct active peers of the same kind at the same token and layer. All focal sites are excluded. The nearest peers minimize the sum of absolute fractional differences from the target's norm and, for routed experts, router weight. Each difference must pass its own tolerance (both default to 0.25). The seed breaks ties. Set `peers=0` to omit controls. A shared expert has no same-kind peer in its layer.
+
+`panel.report` records scores, matches, rejected candidates, missing peers and assay changes in the original units. A single effect subtracts the baseline. A conditional effect subtracts the corresponding leave-one-out score from the joint score. For two sites, `interaction` is the joint effect minus both single effects. For larger sets, `nonadditivity` is the departure from summed single effects and includes lower-order interactions. Missing exposures or scores leave affected contrasts undefined. A failed sham suppresses effects. An incomplete comparison is marked `inconclusive`. A complete one is `observational`. Inspect the peer effects before inferring specificity. See the [runnable example](../examples/component_transfer.py) and [CPU and Metal checks](demiurge/transfers.md).
 
 
 ### Session operations

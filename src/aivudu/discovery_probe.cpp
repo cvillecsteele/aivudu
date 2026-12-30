@@ -25,13 +25,32 @@ using Runs = vector<pair<int, int>>;       // positions [start, stop), stop -1 f
 
 // Qwen4-35B-A3B. A tap is one layer of one input token, never a rank in
 // the router's top-k. All positions are absolute, including restored runs.
+struct Action {
+    float scale = 1;
+    // A complete, already gated or weighted contribution, in runtime order.
+    shared_ptr<vector<float>> donor;
+};
+
 struct Tap {
     int layer, pos;
-    map<pair<string, int>, float> scales;
+    map<pair<string, int>, Action> edits;
     string key(const string & kind) const {
         return to_string(pos) + "." + to_string(layer) + "." + kind;
     }
 };
+
+// A strided argsort view. Preserve exact IDs in the existing float row protocol.
+bool read_route(ggml_tensor * t, size_t offset, vector<float> & out) {
+    int32_t selected[8];
+    if (offset + sizeof(selected) > ggml_nbytes(t)) return false;
+    ggml_backend_tensor_get(t, selected, offset, sizeof(selected));
+    set<int> seen;
+    for (int id : selected) {
+        if (id < 0 || id >= 256 || !seen.insert(id).second) return false;
+        out.push_back(float(id));
+    }
+    return true;
+}
 
 struct Components {
     struct Node { string kind; vector<Tap> taps; };
@@ -87,23 +106,14 @@ struct Components {
             auto & before = rows[tap.key(kind)];
             if (!before.empty()) { error = "duplicate tap at " + name; return; }
             if (ids) {
-                int32_t selected[8];
-                ggml_backend_tensor_get(t, selected, offset, sizeof(selected));
-                set<int> seen;
-                for (int id : selected) {
-                    if (id < 0 || id >= 256 || !seen.insert(id).second) {
-                        error = "invalid expert IDs at " + name;
-                        return;
-                    }
-                    before.push_back(float(id));
-                }
+                if (!read_route(t, offset, before)) { error = "invalid expert IDs at " + name; return; }
                 continue;
             }
             before.resize(size);
             ggml_backend_tensor_get(t, before.data(), offset, size * 4);
             const int span = kind == "head" ? (tap.layer % 4 == 3 ? 256 : 128) : 2048;
             vector<float> changed;
-            for (const auto & [address, scale] : tap.scales) {
+            for (const auto & [address, edit] : tap.edits) {
                 if (address.first != kind) continue;
                 int slot = address.second;
                 if (packed) {
@@ -119,7 +129,16 @@ struct Components {
                     return;
                 }
                 if (changed.empty()) changed = before;
-                for (int j = slot * span; j < (slot + 1) * span; ++j) changed[j] *= scale;
+                auto start = changed.begin() + slot * span;
+                if (edit.donor) {
+                    if (int(edit.donor->size()) != span) {
+                        error = "wrong donor width at " + name;
+                        return;
+                    }
+                    copy(edit.donor->begin(), edit.donor->end(), start);
+                } else {
+                    for (int j = 0; j < span; ++j) start[j] *= edit.scale;
+                }
             }
             if (!changed.empty()) {
                 ggml_backend_tensor_set(t, changed.data(), offset, size * 4);
@@ -184,6 +203,15 @@ bool hook(ggml_tensor * t, bool ask, void * data) {
     }
     if (h.components) {
         if (h.components->error.empty()) h.components->apply(t, k, h.at, h.rows);
+        return true;
+    }
+    // Let ordinary score/trace capture the same graph boundaries as a component
+    // branch. Integer router indices remain read-only.
+    if (t->type == GGML_TYPE_I32 && k.rfind("ffn_moe_topk-", 0) == 0 && !h.edits.count(k) &&
+        t->ne[0] == 8 && t->ne[2] == 1 && t->ne[3] == 1 && t->nb[0] == 4 && t->nb[1] >= 32) {
+        auto & row = h.rows[k];
+        for (int i = h.whole ? 0 : int(t->ne[1])-1; i < t->ne[1]; ++i)
+            if (!read_route(t, i * t->nb[1], row)) throw runtime_error("invalid expert IDs at " + k);
         return true;
     }
     if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) throw runtime_error("unsupported tensor " + k);
@@ -420,10 +448,17 @@ int main(int argc, char ** argv) try {
                 cin >> tap.layer >> tap.pos >> changes;
                 for (int i = 0; i < changes; ++i) {
                     string kind;
-                    int index;
-                    float scale;
-                    cin >> kind >> index >> scale;
-                    tap.scales[{kind,index}] = scale;
+                    int index, width;
+                    Action edit;
+                    if (!(cin >> kind >> index >> edit.scale >> width) || width < 0 || width > 2048)
+                        throw runtime_error("bad component edit");
+                    if (width) {
+                        edit.donor = make_shared<vector<float>>(width);
+                        if (cin.get() != '\n' || !cin.read(reinterpret_cast<char *>(edit.donor->data()), width * 4))
+                            throw runtime_error("short donor row");
+                    }
+                    if (!tap.edits.emplace(make_pair(kind, index), edit).second)
+                        throw runtime_error("duplicate component edit");
                 }
                 plan.add(tap);
             }
@@ -593,10 +628,10 @@ int main(int argc, char ** argv) try {
             for (int j = 0; j < n; ++j) lp[j].push_back(logp(z0, alts[j][0]));
             // One batch each. Together, unequal lengths would be split and only partly steered.
             for (int j = 0; j < n; ++j) {
-                llama_memory_seq_cp(mem, 0, j + 1, -1, -1);
                 Batch c(ctx.get());
                 for (size_t i = 0; i + 1 < alts[j].size(); ++i) c.add(j + 1, alts[j][i], prefix.size() + i, true, j + 1);
                 if (!c.n) continue;
+                llama_memory_seq_cp(mem, 0, j + 1, -1, -1);
                 c.run(h);
                 for (int i = 0; i < c.n; ++i)
                     lp[j].push_back(logp(llama_get_logits_ith(ctx.get(), i), alts[j][i + 1]));

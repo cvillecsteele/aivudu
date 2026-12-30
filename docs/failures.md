@@ -16,6 +16,8 @@ Each entry gives a symptom, a test that separates the explanations, and several 
 
 Compare the same [component branch](api.md#component-branches) with `mode="restore"`, `"split"` and `"full"`. Keep the watch list, supplied tokens, scores and generation limit fixed. Use `restored.mismatches(split)` to check state restoration and `split.mismatches(full)` to isolate batching. A restoration mismatch rules out reuse for this comparison. A batching mismatch calls for fresh full execution of each decision arm. A stable first word can hide a changed route.
 
+When an edit adds an observed layer or token, include it in the baseline via `watch` or `later`. Even with the same input and an identical edited head, [different graph observations changed a Metal score](demiurge/transfers.md). Use `h.compare` for automatic alignment of single and joint knockouts. A missing peer leaves specificity unresolved. An `identical` donor replacement delivered no change. Check the source token and the pre-edit vector before attributing a null result to downstream compensation.
+
 ## Weak specification
 
 **Separate the causes.** Run the prompt alone on the same cases. If it also misses your bar, the mechanism is not the first problem. Look for instructions that conflict and for traits that the judge reads differently from you.

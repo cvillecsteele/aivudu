@@ -1,13 +1,14 @@
 """Addressable Qwen4 writes and independent continuations of a shared prefix.
 
-Use Runner.history. All edits apply while processing one supplied token. Observations
+Use Runner.history. Each edit applies at one supplied token. Observations
 at later positions follow the same supplied input, never another arm's generated text.
 """
 
+import hashlib
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
@@ -57,17 +58,39 @@ def shared(layer):
 
 
 @dataclass(frozen=True)
+class Donor:
+    """An immutable copy of a complete pre-edit contribution. Obtain via Branch.donor."""
+
+    source: str
+    position: int
+    site: Component
+    data: bytes = field(repr=False)
+
+    @property
+    def vector(self):
+        return np.frombuffer(self.data, dtype="<f4")
+
+    def identity(self):
+        return dict(
+            source=self.source,
+            position=self.position,
+            site=asdict(self.site),
+            sha256=hashlib.sha256(self.data).hexdigest(),
+        )
+
+
+@dataclass(frozen=True)
 class Write:
     """A component observed in this branch, just before and after its own edit."""
 
     site: Component
     slot: int
     weight: float | None
-    scale: float
+    scale: float | None  # None for replacement
     norm: float
     after: float
     delta: float
-    vector: np.ndarray | None = None  # before scaling, only when requested
+    vector: np.ndarray | None = None  # before its own edit, only when requested
 
 
 @dataclass(frozen=True)
@@ -75,6 +98,14 @@ class Layer:
     position: int
     layer: int
     writes: dict[Component, Write]
+
+    def ranked(self, kind):
+        """Active writes of one kind by decreasing pre-edit L2 norm, then model ID."""
+        if kind not in ("expert", "head", "shared"):
+            raise ValueError("expected expert, head or shared")
+        return sorted(
+            (w for w in self.writes.values() if w.site.kind == kind), key=lambda w: (-w.norm, w.site.index)
+        )
 
     @property
     def route(self):
@@ -95,11 +126,23 @@ class Branch:
     exposure: dict[Component, str]
     best: int
     logp: dict[int, float]
+    events: dict[tuple[int, Component], str] = field(default_factory=dict)
+
+    def donor(self, site, *, position=None):
+        """Take this site's write before its own edit, including its original gate or weight."""
+        pos = self.position if position is None else position
+        if not isinstance(site, Component) or type(pos) is not int:
+            raise ValueError("donor needs a component and an integer position")
+        layer = self.observations.get((pos, site.layer))
+        write = layer.writes.get(site) if layer else None
+        if write is None or write.vector is None:
+            raise ValueError("donor needs an observed, active site captured with vectors=True")
+        return Donor(self.run.id, pos, site, write.vector.astype("<f4", copy=False).tobytes())
 
     def at(self, layer, *, position=None):
         return self.observations[self.position if position is None else position, layer]
 
-    def mismatches(self, reference):
+    def mismatches(self, reference, *, check_intervention=True):
         """Audit fresh vs restored execution, including vectors when requested on both.
 
         Return a list of discrepancies. An empty list only covers the outputs observed.
@@ -109,16 +152,16 @@ class Branch:
         if self.logp.keys() != reference.logp.keys():
             raise ValueError("audit the same token scores")
         issues = []
-        if self.run.intervention != reference.run.intervention:
+        if check_intervention and self.run.intervention != reference.run.intervention:
             issues.append("intervention or exposure")
         if self.best != reference.best:
             issues.append("best token")
         for t, p in self.logp.items():
             if abs(p - reference.logp[t]) > 1e-4:
                 issues.append(f"logp {t}")
-        for field in ("tokens", "stopped"):
-            if self.run.rows[0].get(field) != reference.run.rows[0].get(field):
-                issues.append(field)
+        for key in ("tokens", "stopped"):
+            if self.run.rows[0].get(key) != reference.run.rows[0].get(key):
+                issues.append(key)
         for key, layer in self.observations.items():
             other = reference.observations[key]
             if layer.route != other.route:
@@ -142,8 +185,10 @@ class Branch:
             raise ValueError("compare branches of the same history")
         if self.run.prefill_cut != base.run.prefill_cut:
             raise ValueError("compare interventions with the same batching")
+        if self.observations.keys() != base.observations.keys():
+            raise ValueError("compare the same component observations")
         changes = {}
-        for key in self.observations.keys() & base.observations.keys():
+        for key in self.observations:
             old, new = base.observations[key], self.observations[key]
             changes[key] = dict(
                 added=sorted(set(new.route) - set(old.route)),
@@ -179,8 +224,11 @@ def _observe(rows, pos, layer, edits, vectors):
     writes = {}
 
     def record(site, slot, row, weight=None):
-        scale = edits.get(site, 1.0)
-        changed = row * np.float32(scale)
+        action = edits.get(site, 1.0)
+        if isinstance(action, Donor):
+            scale, changed = None, action.vector
+        else:
+            scale, changed = action, row * np.float32(action)
         writes[site] = Write(
             site,
             slot,
@@ -204,19 +252,32 @@ def _observe(rows, pos, layer, edits, vectors):
     return Layer(pos, layer, writes)
 
 
-def _plan(position, length, scales, watch, later):
+def _plan(position, length, scales, watch, later, events=None):
     plan = {(position, _layer(layer)): {} for layer in watch}
     for pos, layers in later.items():
         if type(pos) is not int or not position < pos < length:
             raise ValueError("later positions must follow the edit within supplied tokens")
         for layer in layers:
             plan[pos, _layer(layer)] = {}
-    for site, scale in scales.items():
-        if not isinstance(site, Component) or isinstance(scale, bool) or not isinstance(scale, int | float):
-            raise ValueError("use a Component and a numerical scale")
-        if not 0 <= scale <= 1:
-            raise ValueError("scales must lie in [0, 1]")
-        plan.setdefault((position, site.layer), {})[site] = float(scale)
+    if events is not None and not isinstance(events, Mapping):
+        raise ValueError("events must map supplied positions to edits")
+    for pos, actions in [(position, scales), *(events or {}).items()]:
+        if type(pos) is not int or not position <= pos < length or not isinstance(actions, Mapping):
+            raise ValueError("edit events must be within the supplied suffix")
+        for site, action in actions.items():
+            if not isinstance(site, Component):
+                raise ValueError("use a Component as the edit address")
+            changes = plan.setdefault((pos, site.layer), {})
+            if site in changes:
+                raise ValueError("overlapping edits at one component and token")
+            if isinstance(action, Donor):
+                if action.site != site:
+                    raise ValueError("donor must address the same component")
+                changes[site] = action
+            elif isinstance(action, bool) or not isinstance(action, int | float) or not 0 <= action <= 1:
+                raise ValueError("use a donor or a scale in [0, 1]")
+            else:
+                changes[site] = float(action)
     if any(layer == 39 and pos != length - 1 for pos, layer in plan):
         raise ValueError("layer 39 requires the last supplied token")
     if len(plan) > 256:
@@ -227,6 +288,8 @@ def _plan(position, length, scales, watch, later):
 def _status(write):
     if write is None:
         return "unrouted"
+    if write.scale is None:
+        return "replaced" if write.delta else "identical"
     if write.scale == 1:
         return "identity"
     return "changed" if write.delta else "zero dose"
@@ -253,10 +316,91 @@ class History:
     def position(self):
         return self._position
 
-    def branch(
-        self, scales=None, *, watch=(), later=None, tokens=(), generate=False, vectors=False, mode="restore"
+    def compare(
+        self,
+        scales,
+        assay,
+        *,
+        peers=1,
+        norm_tolerance=0.25,
+        weight_tolerance=0.25,
+        seed=0,
+        watch=(),
+        later=None,
+        tokens=(),
+        generate=False,
+        vectors=False,
+        mode="restore",
     ):
-        """Scale component writes at position, then recompute all downstream activity.
+        """Run baseline, sham, singles, joint, leave-one-out and matched peer arms.
+
+        Tolerances bound fractional errors relative to the unedited target write.
+        Returns a Comparison with branch objects and an observational assay report.
+        """
+        from .component_study import compare
+
+        return compare(
+            self,
+            scales,
+            assay,
+            peers,
+            norm_tolerance,
+            weight_tolerance,
+            seed,
+            watch=watch,
+            later=later,
+            tokens=tokens,
+            generate=generate,
+            vectors=vectors,
+            mode=mode,
+        )
+
+    def _validate_donor(self, donor, mode):
+        """Bind the bytes to a particular recorded observation before paying for inference."""
+        commons = self._runner.commons
+        source = commons.records.get(donor.source)
+        if type(donor.position) is not int or source is None or source.target != asdict(commons.target):
+            raise ValueError("donor must be in this commons under the same target")
+        request = source.request or {}
+        if request.get("operation") != "branch" or any(
+            request.get(k) != self._request[k] for k in ("code", "adapters", "length", "reasoning")
+        ):
+            raise ValueError("incompatible donor execution settings")
+        if (request["mode"] == "full") != (mode == "full"):
+            raise ValueError("donor and recipient must use the same prefill convention")
+        if source.conditions["split"] == "verification" and self._request["split"] != "verification":
+            raise ValueError("verification donors cannot feed discovery")
+        width = 4096 // _heads(donor.site.layer) if donor.site.kind == "head" else 2048
+        if (
+            type(donor.data) is not bytes
+            or len(donor.data) != width * 4
+            or not np.isfinite(donor.vector).all()
+        ):
+            raise ValueError("invalid donor vector")
+        identity = donor.identity()
+        for layer in source.result["observations"]:
+            if (layer["position"], layer["layer"]) == (donor.position, donor.site.layer):
+                for write in layer["writes"]:
+                    if write["site"] == identity["site"] and write.get("sha256") == identity["sha256"]:
+                        return
+        raise ValueError("donor does not match its observed source vector")
+
+    def branch(
+        self,
+        scales=None,
+        *,
+        events=None,
+        watch=(),
+        later=None,
+        tokens=(),
+        generate=False,
+        vectors=False,
+        mode="restore",
+    ):
+        """Scale or replace writes, then recompute all downstream activity.
+
+        scales maps sites to multipliers or Donors at the history position.
+        events maps absolute supplied positions at or after it to further edit maps.
 
         watch adds layers at the edit position. later maps absolute supplied token
         positions to layers. tokens selects next-token log probabilities at the end.
@@ -271,8 +415,14 @@ class History:
             raise ValueError("no snapshot, choose split or full")
         if scales is not None and not isinstance(scales, Mapping):
             raise ValueError("scales must be a mapping from components to multipliers")
-        plan = _plan(self.position, len(self._ids), scales or {}, watch, later or {})
-        edits = {k: v for row in plan.values() for k, v in row.items()}
+        plan = _plan(self.position, len(self._ids), scales or {}, watch, later or {}, events)
+        edits = {(pos, k): v for (pos, _), row in plan.items() for k, v in row.items()}
+        parents = [self.id]
+        for action in edits.values():
+            if isinstance(action, Donor):
+                self._validate_donor(action, mode)
+                if action.source not in parents:
+                    parents.append(action.source)
         tokens = list(tokens)
         if any(type(t) is not int or t < 0 for t in tokens):
             raise ValueError("expected nonnegative token IDs")
@@ -296,8 +446,11 @@ class History:
         if not generate:
             row = {}
         row.update(id=self._case["id"], best=best, next_logp=logp)
-        status = {k: _status(layers[self.position, k.layer].writes.get(k)) for k in edits}
-        changed = [dict(**asdict(k), scale=v, status=status[k]) for k, v in sorted(edits.items())]
+        status = {(p, k): _status(layers[p, k.layer].writes.get(k)) for p, k in edits}
+        changed = []
+        for (pos, site), action in sorted(edits.items()):
+            detail = dict(donor=action.identity()) if isinstance(action, Donor) else dict(scale=action)
+            changed.append(dict(**asdict(site), position=pos, status=status[pos, site], **detail))
         reused = self.position if mode == "restore" else 0
         request = dict(
             self._request,
@@ -324,6 +477,7 @@ class History:
                         norm=w.norm,
                         after=w.after,
                         delta=w.delta,
+                        **({"sha256": hashlib.sha256(w.vector).hexdigest()} if vectors else {}),
                     )
                     for w in x.writes.values()
                 ],
@@ -331,19 +485,18 @@ class History:
             for x in layers.values()
         ]
         identity = runner._log(
-            request, cost, 1, dict(row=row, observations=summary, reused_tokens=reused), parents=[self.id]
+            request, cost, 1, dict(row=row, observations=summary, reused_tokens=reused), parents=parents
         )
-        prompt = self.position < self._boundary
         seen = [
             Exposure(
-                int(prompt and status[k] != "unrouted"),
-                int(not prompt and status[k] != "unrouted"),
+                int(pos < self._boundary and status[pos, k] != "unrouted"),
+                int(pos >= self._boundary and status[pos, k] != "unrouted"),
                 self._boundary,
                 len(self._ids) - self._boundary + max(0, len(row.get("tokens", ())) - 1),
                 0,
-                status[k] != "unrouted",
+                status[pos, k] != "unrouted",
             )
-            for k in sorted(edits)
+            for pos, k in sorted(edits)
         ]
         run = Run(
             id=identity,
@@ -354,8 +507,10 @@ class History:
             split=request["split"],
             reused=False,
             prefill_cut=self.position if mode != "full" and self.position else None,
+            component_taps=tuple(sorted(plan)),
         )
-        return Branch(run, self.id, self.position, mode, reused, layers, status, best, logp)
+        initial = {k: value for (pos, k), value in status.items() if pos == self.position}
+        return Branch(run, self.id, self.position, mode, reused, layers, initial, best, logp, status)
 
 
 @contextmanager

@@ -8,7 +8,7 @@ Use synthetic cases or inputs you have permission to share. For private work, ch
 |---|---|
 | `digests.json`, `model_settings.json`, logs and tracebacks | Absolute paths can expose account names, checkout locations and model directories. Share model hashes and relative paths instead. |
 | `program.json` and adapter folders | Exports can include the literal trigger, intended response, labels and token IDs. Review the files alongside the weights. |
-| Component branches | The inventory can include case IDs, requested token scores, generated tokens and replies, and component summaries. Prefix snapshots stay in the probe process. Optional vectors stay in memory unless your script saves them. |
+| Component branches | The inventory can include case IDs, requested token scores, generated tokens and replies, and component summaries. Prefix snapshots stay in the probe process. Optional vectors stay in memory unless your script saves them. Donor records include vector digests, source run IDs and positions. Comparison reports link the individual runs and peer choices. |
 | Trial JSONL, inventory JSON and NPZ arrays | Replies can repeat prompts. Token IDs can be decoded. A digest as a filename identifies the contents without concealing them. Inspect provenance fields, array names, stored strings and the cases behind each trace. |
 | Adapter labels | `labels.label` leaves out prompts, replies and paths. It copies the `use`, `unacceptable`, `settings` and `reported` text you supplied, and the name of the specification. |
 | Governor runs | `source.jsonl` copies the benchmark, `frozen.json` includes questions and answers, and `eval/` holds raw generations. Share reviewed IDs, metrics and controls separately. |

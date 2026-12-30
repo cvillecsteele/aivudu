@@ -129,6 +129,20 @@ In the [Metal test](docs/demiurge/components.md), removing expert 84 at layer 24
 
 **Check the prefill boundary.** Restoring a prefix matched a fresh run split at the same token on the tested arms. Processing the whole prompt together changed scores on CPU and Metal. The example reports this difference. For a conclusion about ordinary inference, repeat each arm with `mode="full"`. See [how to diagnose a mismatch](docs/failures.md#prefill-differences).
 
+### Transfer a write and test its specificity
+
+What would happen if a head answering “Which is larger?” contributed the output it produced for “Which is smaller?” The [transfer example](examples/component_transfer.py) captures that output and [substitutes it at the same component](docs/api.md#transfer-a-write-across-contexts) in the other context. The head's own recurrent state update stays intact. You can also [intervene at several supplied tokens](docs/api.md#intervene-at-multiple-supplied-tokens) and observe what persists after the edits end.
+
+Use a fresh directory. The example runs on CPU by default. Add `--device gpu` for Metal.
+
+```bash
+python examples/component_transfer.py "$AIVUDU_MODEL" runs/transfer-example
+```
+
+The example checks self-replacement, then uses [`h.compare`](docs/api.md#compare-matched-peers-and-joint-effects) to test two head knockouts separately, together and against active peers of similar output magnitude. In the [CPU and Metal tests](docs/demiurge/transfers.md), the model still began “11 is larger” after every transfer. Both individual knockout effects on the first digit's score changed sign across backends.
+
+**Match what you observe.** On Metal, changing which graph nodes the probe observed moved the score even when the transferred head output was identical. Keep the backend, prefill boundary and observed layers and tokens fixed. Paired assays and branch differences reject mismatched observation plans.
+
 ### Choose a mechanism from the evidence
 
 What can the model already do, and what would help it do that at the right time? In the [arithmetic handoff](docs/handshake.md), the adapter supplied labels and controlled when to start the second operation. Qwen4 added the numbers, wrote the sum into ordinary generated text and used it to double the result. The adapter’s writers had zero weight on every digit.
@@ -273,7 +287,11 @@ python examples/governor_rebuild.py /tmp/governor.gguf
 
 Install the development extras with `uv pip install -e '.[dev]'` and run `python -m pytest -q`. For the local discovery probe integration, set `AIVUDU_MODEL` to the first shard as above and run `AIVUDU_PROBE_INTEGRATION=1 python -m pytest -q tests/test_probe.py`.
 
-The [component integration test](tests/test_component_probe.py) uses the same `AIVUDU_MODEL`. Run `AIVUDU_COMPONENT_DEVICE=cpu python -m pytest -qs tests/test_component_probe.py` or select `gpu` for Metal. The offline suite includes synthetic component checks.
+The [branch](tests/test_component_probe.py) and [transfer](tests/test_transfer_probe.py) integration tests use the same `AIVUDU_MODEL`. Set `AIVUDU_COMPONENT_DEVICE` to `cpu` or `gpu` for Metal. The offline suite includes synthetic component checks.
+
+```bash
+AIVUDU_COMPONENT_DEVICE=cpu python -m pytest -qs tests/test_component_probe.py tests/test_transfer_probe.py
+```
 
 Full experimental reproductions, including the single latch, interlock, dynamics and reasoning benchmark, live in the companion [research](https://github.com/cvillecsteele/aivudu-research) and [archive](https://github.com/cvillecsteele/aivudu-archive) repositories. The [research guide](docs/research.md) shows how to combine them. The toolkit includes the compact inputs needed for its own examples and tests.
 
@@ -284,7 +302,7 @@ Aivudu combines activation observation, analytical synthesis, counterfactual rep
 | Task | Implementation | Entry points |
 |---|---|---|
 | Observe, perturb and evaluate a behavior | [Discovery instruments](docs/api.md#the-five-instruments) | `lab.Runner`, `observe`, `contrast`, `perturb`, `screen`, `prune`, `evaluate`, `fit`, `lab.export` |
-| Compare head and expert contributions | [Component branches](docs/api.md#component-branches) | `Runner.history`, `History.branch`, `components.head`, `components.expert`, `components.shared` |
+| Compare head and expert contributions | [Component branches](docs/api.md#component-branches) | `Runner.history`, `History.branch`, `Branch.donor`, `History.compare`, `components.head`, `components.expert`, `components.shared` |
 | Test an adapter and label it | [Behavior check and label](docs/api.md#behavior-check-and-label) | `check.behavior`, `check.Judge`, `labels.label` |
 | Check interference and composition | [Spectrum API and results](docs/spectrum.md) | `InterferenceSpectrum`, `Case`, `StateCheck`, `baseline`, `assess`, `composition` |
 | Discover how to change a behavior | [Discovery API](docs/api.md#behavioral-discovery) | `Specification`, `Session`, `Budget`, `Evidence` |

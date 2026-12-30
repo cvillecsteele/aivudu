@@ -313,6 +313,10 @@ class Session:
             baseline, "prefill_cut", None
         ):
             raise ValueError("a baseline needs the same prefill boundary")
+        if baseline is not None and getattr(run, "component_taps", ()) != getattr(
+            baseline, "component_taps", ()
+        ):
+            raise ValueError("a baseline needs the same component observations")
         for k in by:
             if any(k not in c for c in run.cases):
                 raise ValueError(f"every case needs {k}")

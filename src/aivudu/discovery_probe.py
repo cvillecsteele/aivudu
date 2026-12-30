@@ -251,14 +251,17 @@ class Lab:
         """Run a fixed suffix, collect selected rows and optionally decode greedily."""
         if not self._reserved:
             raise RuntimeError("branch needs an open history")
-        parts = ["branch", ("full", "split", "restore").index(mode), cut, limit, len(plan)]
+        header = f"branch {('full', 'split', 'restore').index(mode)} {cut} {limit} {len(plan)}"
+        body = bytearray()
         for (pos, layer), edits in plan.items():
-            parts.extend((layer, pos, len(edits)))
-            for address, scale in edits.items():
-                parts.extend((address.kind, address.index, scale))
-        parts.extend((len(ids), *ids))
+            body.extend(f"{layer} {pos} {len(edits)}\n".encode())
+            for address, action in edits.items():
+                scale, data = (action, b"") if isinstance(action, float) else (1, action.data)
+                body.extend(f"{address.kind} {address.index} {scale} {len(data) // 4}\n".encode())
+                body.extend(data)
+        body.extend(f"{len(ids)} {' '.join(map(str, ids))}\n".encode())
         start = time.monotonic()
-        self._send(" ".join(map(str, parts)))
+        self._send(header, body)
         count = self._line()
         if count.startswith("error "):
             raise RuntimeError(count[6:])

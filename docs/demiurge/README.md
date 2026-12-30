@@ -2,7 +2,7 @@
 
 **Keep this investigation in Aivudu.** The most useful extra is the ability to remove one named expert's contribution at one token and watch later routing change. Demiurge's loader cannot run this checkpoint. Aivudu exposed the failure in about a minute on Metal. No cross-engine speed or discovery advantage was established.
 
-**What changed since the evaluation.** Aivudu now supports [component branches](../api.md#component-branches) through its own llama.cpp probe. The [CPU and Metal checks](components.md) used a separate synthetic comparison. The lookup question remains open. See [PRD progress](prd.md#implemented-slice) for the scope of the implementation.
+**What changed since the evaluation.** Aivudu now supports [component branches](../api.md#component-branches) through its own llama.cpp probe. The [CPU and Metal checks](components.md) used a separate synthetic comparison. [Follow-up transfers and matched controls](transfers.md) also used that comparison. The lookup question remains open. See [PRD progress](prd.md#implemented-slice) for the scope of the implementation.
 
 ## What the local model did
 

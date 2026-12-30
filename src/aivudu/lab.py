@@ -238,6 +238,7 @@ class Run:
     reused: bool
     # Absolute position where prefill was split. None for ordinary unsplit execution.
     prefill_cut: int | None = None
+    component_taps: tuple[tuple[int, int], ...] = ()  # (absolute token position, layer)
 
 
 class Runner:

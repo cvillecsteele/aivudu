@@ -11,6 +11,9 @@ Start from what you want to do or what went wrong. Each entry gives a first call
 | Give the model exactly what a llama.cpp server gives it | [`rendered`, `Runner(..., temperature=)`](#reproduce-a-server) |
 | Remember something from earlier in the conversation | [`composition.conditional_write`](#remember-an-earlier-event) |
 | Observe a head or expert and test single and joint knockouts | [`run.history` and `h.branch`](api.md#component-branches) |
+| Substitute a head or expert write from another context | [`branch.donor`](api.md#transfer-a-write-across-contexts) |
+| Edit several supplied tokens and observe what persists | [`h.branch(events=...)`](api.md#intervene-at-multiple-supplied-tokens) |
+| Test cooperation or redundancy against active peers | [`h.compare`](api.md#compare-matched-peers-and-joint-effects) |
 | Find which parts of an edit matter | [`s.prune`](#find-which-parts-matter) |
 | Compare two adapters, or an adapter with a prompt | [`s.evaluate`](#compare-two-arms-fairly) |
 | Test an adapter before anyone uses it | [`check.behavior`](#test-an-adapter) |

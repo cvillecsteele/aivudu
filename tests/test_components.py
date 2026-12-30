@@ -189,3 +189,174 @@ def test_fail_closed(runner):
         assert h.branch(mode="full").reused_tokens == 0
         raise RuntimeError("exit")
     assert not runner.lab.live
+
+
+def test_donor_provenance_and_timing(runner):
+    site = c.head(24, 3)
+    with runner.history(dict(CASE, id="source")) as h:
+        source = h.branch(watch=[24], vectors=True)
+        donor = source.donor(site)
+        assert not donor.vector.flags.writeable
+        with pytest.raises(ValueError, match="active"):
+            source.donor(c.expert(24, 99))
+        with pytest.raises(ValueError, match="vectors"):
+            h.branch(watch=[24]).donor(site)
+    with runner.history(CASE) as h:
+        p = h.position
+        edits = {p + 1: {site: donor}, p + 2: {site: 0.5}}
+        branch = h.branch({site: 0}, events=edits, vectors=True)
+        assert branch.events == {(p, site): "changed", (p + 1, site): "identical", (p + 2, site): "changed"}
+        assert branch.exposure == {site: "changed"}
+        assert branch.at(24, position=p + 1).writes[site].scale is None
+        assert [(e.prompt, e.reply) for e in branch.run.exposures[0]] == [(1, 0), (0, 1), (0, 1)]
+        record = runner.commons.records[branch.run.id]
+        assert record.parents == [h.id, source.run.id]
+        assert record.intervention["scales"][1]["donor"] == donor.identity()
+        calls = runner.lab.passes
+        for kw in [
+            dict(scales={site: 0}, events={p: {site: 1}}),
+            dict(events={p - 1: {site: 1}}),
+            dict(events={p + 3: {site: 0}}),
+            dict(scales={c.head(24, 4): donor}),
+            dict(scales={site: donor}, mode="full"),
+        ]:
+            with pytest.raises(ValueError):
+                h.branch(**kw)
+        for bad in [
+            replace(donor, data=bytes(len(donor.data))),
+            replace(donor, source="missing"),
+            replace(donor, data=b""),
+            replace(donor, position=donor.position + 1),
+        ]:
+            with pytest.raises(ValueError, match="donor"):
+                h.branch({site: bad})
+        assert runner.lab.passes == calls
+
+
+def test_verification_donor_is_rejected_before_execution(runner):
+    site = c.head(3, 1)
+    with runner.history(CASE, split="verification") as h:
+        donor = h.branch(watch=[3], vectors=True).donor(site)
+    with runner.history(CASE) as h:
+        before = runner.lab.passes
+        with pytest.raises(ValueError, match="verification"):
+            h.branch({site: donor})
+        assert runner.lab.passes == before
+
+
+def test_routed_donor_follows_id_and_preserves_recipient_weight():
+    site = c.expert(24, 17)
+    donor = c.Donor("fixture", 3, site, np.full(2048, 2, dtype="<f4").tobytes())
+    raw = rows(0, 24, {}, slot=6)
+    raw["0.24.sum"] = donor.vector.copy()
+    layer = c._observe(raw, 0, 24, {site: donor}, True)
+    w = layer.writes[site]
+    assert w.slot == 6 and w.weight == 0.125
+    assert w.after == pytest.approx(2 * 2048**0.5)
+    assert layer.ranked("expert")[0].site == site
+    with pytest.raises(RuntimeError, match="reconstruct"):
+        c._observe(rows(0, 24, {}), 0, 24, {site: donor}, True)
+
+
+@pytest.mark.parametrize(
+    "scores,expected",
+    [
+        ([1, 1, 1, 0], -1),  # Either of the two paths suffices.
+        ([0, 1, 1, 0], -2),  # Each knockout helps alone, together they interfere.
+        ([0, 1, 2, 3], 0),
+    ],
+)
+def test_matched_comparison(runner, monkeypatch, scores, expected):
+    a, b = c.head(24, 4), c.head(24, 3)
+    original = runner.lab._branch
+
+    def planted(ids, cut, mode, plan, limit):
+        raw, row = original(ids, cut, mode, plan, limit)
+        edits = plan[cut, 24]
+        index = int(edits.get(a) == 0) + 2 * int(edits.get(b) == 0)
+        row["text"] = str(scores[index])
+        return raw, row
+
+    monkeypatch.setattr(runner.lab, "_branch", planted)
+    assay = discovery.Assay("planted", "1", "points", lambda case, row: float(row["text"]))
+    with runner.history(CASE) as h:
+        panel = h.compare({a: 0, b: 0}, assay, generate=True, peers=2, norm_tolerance=0, seed=8)
+        assert panel.report["interaction"] == expected
+        assert panel.without[a] is panel.singles[b]
+        assert panel.report["sites"][0]["conditional_effect"] == scores[3] - scores[1]
+        assert runner.commons.records[panel.id].status == "observational"
+        for matches in panel.controls.values():
+            peers = {next(iter(x.exposure)) for x in matches}
+            assert len(peers) == 2 and not peers & {a, b}
+        again = h.compare({b: 0, a: 0}, assay, generate=True, peers=2, norm_tolerance=0, seed=8)
+        assert [x.exposure for x in panel.controls[a]] == [x.exposure for x in again.controls[a]]
+
+
+def test_missing_peer_or_dose_is_inconclusive(runner):
+    assay = discovery.Assay("best", "1", "tokens", lambda case, row: row["best"])
+    with runner.history(CASE) as h:
+        for site in (c.shared(24), c.expert(24, 99), c.expert(24, 1)):
+            panel = h.compare({site: 0}, assay)
+            assert panel.report["sites"][0]["missing_peers"] == 1
+            assert runner.commons.records[panel.id].status == "inconclusive"
+            if site.kind == "expert":
+                assert panel.report["joint_effect"] is None
+        with pytest.raises(ValueError):
+            h.compare({c.shared(24): 1}, assay)
+
+
+def test_three_way_comparison_and_failed_sham(runner, monkeypatch):
+    a, b, d = (c.head(24, i) for i in (4, 5, 6))
+    assay = discovery.Assay("choice", "1", "tokens", lambda case, row: row["best"])
+    with runner.history(CASE) as h:
+        panel = h.compare({a: 0, b: 0.5, d: 0}, assay, peers=0)
+        assert len(panel.report["scores"]) == 9
+        assert panel.report["interaction"] is None and panel.report["nonadditivity"] == 0
+        assert panel.without[b].exposure == {a: "changed", d: "changed"}
+        original = runner.lab._branch
+
+        def broken(ids, cut, mode, plan, limit):
+            raw, row = original(ids, cut, mode, plan, limit)
+            if plan[cut, 24].get(a) == 1:
+                raw["logits"] = np.array([1, 0], "f4")
+            return raw, row
+
+        monkeypatch.setattr(runner.lab, "_branch", broken)
+        result = h.compare({a: 0, b: 0}, assay, peers=0).report
+        assert result["status"] == "inconclusive" and "best token" in result["sham_mismatches"]
+        assert result["interaction"] is None and result["joint_effect"] is None
+
+
+def test_router_weight_tolerance_controls_peer_selection(runner, monkeypatch):
+    # Identical norms, one peer with a dissimilar gate. Never relax the gate tolerance.
+    original = runner.lab._branch
+
+    def route(ids, cut, mode, plan, limit):
+        raw, row = original(ids, cut, mode, plan, limit)
+        key = f"{cut}.24."
+        raw[key + "expert"][:2] = [1, -0.5]
+        raw[key + "weight"][:2] = [0.1875, 0.0625]
+        raw[key + "sum"][:2] += np.array([1, -0.5]) * plan[cut, 24].get(c.expert(24, 0), 1)
+        return raw, row
+
+    monkeypatch.setattr(runner.lab, "_branch", route)
+    assay = discovery.Assay("choice", "1", "tokens", lambda case, row: row["best"])
+    with runner.history(CASE) as h:
+        target = c.expert(24, 17)
+        denied = h.compare({target: 0.5}, assay, weight_tolerance=0.49)
+        assert denied.report["sites"][0]["candidates"][0]["weight_error"] == 0.5
+        assert denied.report["status"] == "inconclusive"
+        allowed = h.compare({target: 0.5}, assay, weight_tolerance=0.5)
+        assert allowed.report["status"] == "observational"
+        assert allowed.controls[target][0].at(24).writes[c.expert(24, 0)].scale == 0.5
+
+
+def test_compare_requires_identical_observation_plan(runner):
+    assay = discovery.Assay("best", "1", "tokens", lambda case, row: row["best"])
+    with runner.history(CASE) as h:
+        base = h.branch(watch=[24])
+        changed = h.branch({c.head(24, 3): 0}, watch=[27])
+        with pytest.raises(ValueError, match="same component observations"):
+            changed.differences(base)
+        with pytest.raises(ValueError, match="same component observations"):
+            runner.session.evaluate(changed.run, assay, baseline=base.run)

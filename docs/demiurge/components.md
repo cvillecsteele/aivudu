@@ -4,6 +4,8 @@
 
 **One-token interventions worked on Qwen4-35B-A3B-Unbound Q5_K_M on CPU and Metal.** A restored prefix matched fresh execution split at the same token for the baseline and joint intervention tested. Processing the prompt in one batch produced different scores. Keep the execution modes separate and use fresh full runs for conclusions about ordinary inference.
 
+For later work on donor replacement, matched controls and the effect of changing graph observations, see [the transfer study](transfers.md). The measurements below describe the first component implementation.
+
 ## What changed
 
 The synthetic prompt asked “Which is larger, 11 or 3?” with reasoning off, one hooked sequence, context 512, no adapter and a four-token greedy limit. At absolute position 33, the final prompt token, observe layers 24, 27 and 39. Choose **A** as the second expert in layer 24's baseline route on that backend. Choose **B** as query head 2 at layer 27. Remove each write alone and both together. Score the log probability of the first digit of “11” in nats. This is an exploratory selection on the same case.
