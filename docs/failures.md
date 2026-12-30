@@ -10,6 +10,11 @@ Each entry gives a symptom, a test that separates the explanations, and several 
 | Copies, code or other protected text change | [Leakage](#leakage) |
 | Right answers become wrong | [Lost accuracy](#lost-accuracy) |
 | Something important is missing from a reply | [Omission](#omission) |
+| An unedited branch changes routing or scores | [Prefill differences](#prefill-differences) |
+
+## Prefill differences
+
+Compare the same [component branch](api.md#component-branches) with `mode="restore"`, `"split"` and `"full"`. Keep the watch list, supplied tokens, scores and generation limit fixed. Use `restored.mismatches(split)` to check state restoration and `split.mismatches(full)` to isolate batching. A restoration mismatch rules out reuse for this comparison. A batching mismatch calls for fresh full execution of each decision arm. A stable first word can hide a changed route.
 
 ## Weak specification
 

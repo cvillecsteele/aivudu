@@ -10,6 +10,7 @@ Start from what you want to do or what went wrong. Each entry gives a first call
 | Study the model with reasoning on | [`Runner(..., reasoning="low")`](#turn-reasoning-on) |
 | Give the model exactly what a llama.cpp server gives it | [`rendered`, `Runner(..., temperature=)`](#reproduce-a-server) |
 | Remember something from earlier in the conversation | [`composition.conditional_write`](#remember-an-earlier-event) |
+| Observe a head or expert and test single and joint knockouts | [`run.history` and `h.branch`](api.md#component-branches) |
 | Find which parts of an edit matter | [`s.prune`](#find-which-parts-matter) |
 | Compare two adapters, or an adapter with a prompt | [`s.evaluate`](#compare-two-arms-fairly) |
 | Test an adapter before anyone uses it | [`check.behavior`](#test-an-adapter) |
@@ -18,6 +19,7 @@ Start from what you want to do or what went wrong. Each entry gives a first call
 
 | Something is wrong | Look at |
 |---|---|
+| A restored branch differs from the original run | [Prefill differences](failures.md#prefill-differences) |
 | The first words of the reply do not change | [Reach the first word](#reach-the-first-word) |
 | Replies loop or run away | [Runaway](failures.md#runaway) |
 | Protected text changes | [Leakage](failures.md#leakage) |

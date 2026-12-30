@@ -52,12 +52,14 @@ def render(turns: Sequence[str], *, system: str = "", reasoning: str = "off") ->
     return text + "<|im_start|>assistant\n<think>" + (CLOSE if reasoning == "off" else "")
 
 
-def target(model, probe: Sequence[str | Path] = SOURCES, directory=None) -> Target:
+def target(model, probe: Sequence[str | Path] = SOURCES, directory=None, *, device="gpu") -> Target:
     """Identity of a local GGUF model, the installed llama.cpp and the probe's source files.
 
     Hashing a large model takes a while, so its digests are kept in the commons directory
     and reused while the size and modification time of each file stay the same.
     """
+    if device not in ("cpu", "gpu"):
+        raise ValueError("device must be cpu or gpu")
     if directory is None:
         raise ValueError("give the commons directory, where the digests are kept")
     model, directory = Path(model), Path(directory)
@@ -82,7 +84,9 @@ def target(model, probe: Sequence[str | Path] = SOURCES, directory=None) -> Targ
     build = next(x for x in (version.stderr + version.stdout).splitlines() if x.startswith("version"))
     # The recorded names are from before the probe was packaged, so older inventories stay valid.
     code = {f"examples/{Path(p).name}": digest(p) for p in probe}
-    return Target("+".join(stamps), kind[1], build + " Metal", fingerprint(code))
+    return Target(
+        "+".join(stamps), kind[1], build + (" Metal" if device == "gpu" else " CPU"), fingerprint(code)
+    )
 
 
 @dataclass(frozen=True, eq=False)
@@ -232,6 +236,8 @@ class Run:
     intervention: dict | None
     split: str
     reused: bool
+    # Absolute position where prefill was split. None for ordinary unsplit execution.
+    prefill_cut: int | None = None
 
 
 class Runner:
@@ -292,6 +298,16 @@ class Runner:
                 temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, samples=samples
             )
             self.settings["sampling"] = self.sampling
+
+    def history(self, case, *, before=prompt_last, adapters=(), split="discovery", max_bytes=512 << 20):
+        """Open a single-sequence Qwen4 component experiment before one supplied token.
+
+        Use as a context manager. max_bytes bounds one resident snapshot. Zero disables
+        snapshots for full and fresh split execution. See aivudu.components.History.
+        """
+        from .components import history
+
+        return history(self, case, before, adapters, split, max_bytes)
 
     def prompt(self, case):
         """Token IDs submitted before the reply, and how many of them belong to the prompt."""
@@ -529,7 +545,7 @@ class Runner:
         self.lab.steer([])
         return results
 
-    def _log(self, request, cost, count, result, arrays=None):
+    def _log(self, request, cost, count, result, arrays=None, *, parents=()):
         edited = request.get("intervention")
         sampling = request.get("execution", {}).get("sampling")
         identity = self.commons.log(
@@ -544,6 +560,7 @@ class Runner:
                 intervention=edited,
                 cost=cost,
                 request=request,
+                parents=list(parents),
             ),
             arrays=arrays,
         )

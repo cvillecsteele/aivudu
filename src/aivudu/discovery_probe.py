@@ -23,6 +23,8 @@ class Lab:
     applied: int = field(default=0)
     schedules: list | None = None
 
+    _reserved: bool = field(default=False, init=False)
+
     def __post_init__(self):
         self.source, self.sink = self.process.stdout, self.process.stdin
         self._ready()
@@ -38,6 +40,8 @@ class Lab:
         return line.decode().strip()
 
     def _send(self, text, data=b""):
+        if self._reserved and text.partition(" ")[0] not in ("encode", "chat", "branch"):
+            raise RuntimeError("close the active history before using this context")
         self.sink.write(text.encode() + b"\n" + data)
         self.sink.flush()
 
@@ -223,6 +227,54 @@ class Lab:
                     for cases, runs in zip(plan, pushed, strict=True)
                 ]
         return result
+
+    @contextmanager
+    def _prefix(self, ids, cap):
+        """Own this context until release. A competing Runner must not reset it."""
+        body = f" {len(ids)} " + " ".join(map(str, ids)) if ids else ""
+        start = time.monotonic()
+        self._send(f"prefix {int(bool(ids))} {cap}{body}")
+        self._reserved = True
+        try:
+            size = self._line()
+            if size.startswith("error "):
+                raise RuntimeError(size[6:])
+            self._charge(int(bool(ids)), len(ids), start)
+            yield int(size)
+        finally:
+            self._reserved = False
+            if self.process.poll() is None:
+                self._send("release 0")
+                self._ready()
+
+    def _branch(self, ids, cut, mode, plan, limit):
+        """Run a fixed suffix, collect selected rows and optionally decode greedily."""
+        if not self._reserved:
+            raise RuntimeError("branch needs an open history")
+        parts = ["branch", ("full", "split", "restore").index(mode), cut, limit, len(plan)]
+        for (pos, layer), edits in plan.items():
+            parts.extend((layer, pos, len(edits)))
+            for address, scale in edits.items():
+                parts.extend((address.kind, address.index, scale))
+        parts.extend((len(ids), *ids))
+        start = time.monotonic()
+        self._send(" ".join(map(str, parts)))
+        count = self._line()
+        if count.startswith("error "):
+            raise RuntimeError(count[6:])
+        rows = self._rows(int(count))
+        n, stopped, size = map(int, self._line().split())
+        tokens = list(map(int, self._line().split()))
+        text = self.source.read(size).decode(errors="replace")
+        if len(tokens) != n:
+            raise RuntimeError("incomplete branch")
+        extra = max(n - 1, 0)
+        self._charge(
+            1 + extra + int(bool(cut) and mode == "split"),
+            len(ids) + extra - (cut if mode == "restore" else 0),
+            start,
+        )
+        return rows, dict(tokens=tokens, text=text, stopped=bool(stopped))
 
     def _charge(self, passes, tokens, start):
         self.passes += passes

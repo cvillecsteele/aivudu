@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -22,7 +23,116 @@ struct Edit { vector<float> v; float add, project; size_t id; };
 struct Row { int track, pos; };            // one token of a batch. A track is one scheduled sequence.
 using Runs = vector<pair<int, int>>;       // positions [start, stop), stop -1 for no end
 
+// Qwen4-35B-A3B. A tap is one layer of one input token, never a rank in
+// the router's top-k. All positions are absolute, including restored runs.
+struct Tap {
+    int layer, pos;
+    map<pair<string, int>, float> scales;
+    string key(const string & kind) const {
+        return to_string(pos) + "." + to_string(layer) + "." + kind;
+    }
+};
+
+struct Components {
+    struct Node { string kind; vector<Tap> taps; };
+    map<string, Node> nodes;
+    string error;
+
+    void add(const Tap & tap) {
+        auto bind = [&](const string & name, const string & kind) {
+            auto & node = nodes[name + "-" + to_string(tap.layer) + "#0"];
+            node.kind = kind;
+            node.taps.push_back(tap);
+        };
+        bind(tap.layer % 4 == 3 ? "attn_gated" : "final_output", "head");
+        bind("ffn_moe_topk", "ids");
+        bind("ffn_moe_weights_norm", "weight");
+        bind("ffn_moe_weighted", "expert");
+        bind("ffn_shexp_gated", "shared");
+        bind("ffn_moe_out", "sum");
+    }
+
+    void apply(ggml_tensor * t, const string & name, const vector<Row> & at,
+               map<string, vector<float>> & rows) {
+        auto & node = nodes.at(name);
+        const string & kind = node.kind;
+        for (const auto & tap : node.taps) {
+            const int token = tap.pos - at.front().pos;
+            const int count = int(at.size());
+            if (token < 0 || token >= count || at[token].pos != tap.pos) {
+                error = "unexpected split at " + name;
+                return;
+            }
+            const bool packed = kind == "expert";
+            const bool ids = kind == "ids";
+            const int width = kind == "head" ? 4096 : ids || kind == "weight" ? 8 : 2048;
+            // llama.cpp selects only the logit rows before the final FFN.
+            const bool last = tap.layer == 39 && kind != "head";
+            const int n = last ? 1 : count;
+            if ((last && token != count - 1) || t->type != (ids ? GGML_TYPE_I32 : GGML_TYPE_F32) ||
+                t->ne[0] != width || t->ne[1] != (packed ? 8 : n) ||
+                t->ne[2] != (packed ? n : 1) || t->ne[3] != 1 ||
+                t->nb[0] != 4 || (packed && t->nb[1] != 4 * size_t(width))) {
+                error = "unsupported layout at " + name;
+                return;
+            }
+            const size_t size = width * (packed ? 8 : 1);
+            // topk is normally a strided view of the full argsort.
+            const size_t stride = t->nb[packed ? 2 : 1];
+            const size_t offset = last ? 0 : token * stride;
+            if ((n > 1 && stride < size * 4) || offset + size * 4 > ggml_nbytes(t)) {
+                error = "invalid stride at " + name;
+                return;
+            }
+            auto & before = rows[tap.key(kind)];
+            if (!before.empty()) { error = "duplicate tap at " + name; return; }
+            if (ids) {
+                int32_t selected[8];
+                ggml_backend_tensor_get(t, selected, offset, sizeof(selected));
+                set<int> seen;
+                for (int id : selected) {
+                    if (id < 0 || id >= 256 || !seen.insert(id).second) {
+                        error = "invalid expert IDs at " + name;
+                        return;
+                    }
+                    before.push_back(float(id));
+                }
+                continue;
+            }
+            before.resize(size);
+            ggml_backend_tensor_get(t, before.data(), offset, size * 4);
+            const int span = kind == "head" ? (tap.layer % 4 == 3 ? 256 : 128) : 2048;
+            vector<float> changed;
+            for (const auto & [address, scale] : tap.scales) {
+                if (address.first != kind) continue;
+                int slot = address.second;
+                if (packed) {
+                    const auto route = rows.find(tap.key("ids"));
+                    if (route == rows.end()) { error = "missing routing IDs at " + name; return; }
+                    const auto & choices = route->second;
+                    auto found = find(choices.begin(), choices.end(), float(slot));
+                    if (found == choices.end()) continue;  // requested expert did not participate
+                    slot = int(found - choices.begin());
+                }
+                if (slot < 0 || size_t(slot + 1) * span > size) {
+                    error = "invalid component at " + name;
+                    return;
+                }
+                if (changed.empty()) changed = before;
+                for (int j = slot * span; j < (slot + 1) * span; ++j) changed[j] *= scale;
+            }
+            if (!changed.empty()) {
+                ggml_backend_tensor_set(t, changed.data(), offset, size * 4);
+                vector<float> actual(size);
+                ggml_backend_tensor_get(t, actual.data(), offset, size * 4);
+                if (memcmp(actual.data(), changed.data(), size * 4)) error = "write mismatch at " + name;
+            }
+        }
+    }
+};
+
 struct Hooks {
+    Components * components = nullptr;
     bool listing = false, capturing = false, whole = false;
     int tokens = 0;
     map<string, int> seen;                 // occurrences of each name in the current batch
@@ -68,9 +178,13 @@ bool hook(ggml_tensor * t, bool ask, void * data) {
                 to_string(t->ne[1]) + "," + to_string(t->ne[2]) + "," + to_string(t->ne[3]));
             return false;
         }
-        bool need = (h.capturing && h.want.count(k)) || h.edits.count(k);
+        bool need = (h.components && h.components->nodes.count(k)) || (h.capturing && h.want.count(k)) || h.edits.count(k);
         if (need) h.asked[to_string(reinterpret_cast<uintptr_t>(t))] = k;
         return need;
+    }
+    if (h.components) {
+        if (h.components->error.empty()) h.components->apply(t, k, h.at, h.rows);
+        return true;
     }
     if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) throw runtime_error("unsupported tensor " + k);
     vector<float> x(ggml_nelements(t));
@@ -193,6 +307,20 @@ int main(int argc, char ** argv) try {
         vector<float> scale(set.size(), 1);
         if (llama_set_adapters_lora(ctx.get(), set.data(), set.size(), scale.data())) throw runtime_error("adapter failed");
     };
+    vector<uint8_t> snapshot;
+    vector<llama_token> saved_ids;
+    auto emit_reply = [&](const vector<llama_token> & ids) {
+        string text;
+        for (auto id : ids) {
+            char buf[4096];
+            int len = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
+            if (len < 0) throw runtime_error("detokenization failed");
+            if (!llama_vocab_is_eog(vocab, id)) text.append(buf, len);
+        }
+        cout << ids.size() << ' ' << (!ids.empty() && llama_vocab_is_eog(vocab, ids.back())) << ' ' << text.size() << '\n';
+        for (auto id : ids) cout << id << ' ';
+        cout << '\n' << text;
+    };
     auto emit_rows = [&] {
         for (auto & [k, v] : h.rows) {
             cout << k << ' ' << v.size() << '\n';
@@ -219,6 +347,8 @@ int main(int argc, char ** argv) try {
             if (!(cin >> length >> hooked >> size)) throw runtime_error("bad context");
             slots = n;
             auto path = read_text(size);
+            vector<uint8_t>().swap(snapshot);
+            saved_ids.clear();
             ctx.reset();
             auto p = llama_context_default_params();
             p.n_ctx = slots * length;
@@ -241,6 +371,105 @@ int main(int argc, char ** argv) try {
         } else if (op == "arm") {                    // load an adapter for compare without activating it
             arms.push_back(load(read_text(n)));
             cout << arms.size() - 1 << endl;
+        } else if (op == "release") {
+            h.rows.clear();
+            vector<uint8_t>().swap(snapshot);
+            saved_ids.clear();
+            cout << "ready" << endl;
+        } else if (op == "prefix") {
+            // Keep one opaque, context-local parent. Never persist or deserialize external bytes.
+            size_t cap;
+            cin >> cap;
+            vector<llama_token> ids;
+            if (n) ids = read_ids();
+            snapshot.clear();
+            saved_ids.clear();
+            char arch[64] = {};
+            llama_model_meta_val_str(model.get(), "general.architecture", arch, sizeof(arch));
+            if (string(arch) != "qwen4exp" || llama_model_n_embd(model.get()) != 2048 ||
+                llama_model_n_layer(model.get()) != 40) {
+                cout << "error expected Qwen4-35B-A3B" << endl;
+                continue;
+            }
+            if (!ids.empty()) {
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                Batch b(ctx.get());
+                for (int i = 0; i < int(ids.size()); ++i) b.add(0, ids[i], i, i+1 == int(ids.size()));
+                b.run(h);
+                size_t bytes = llama_state_seq_get_size(ctx.get(), 0);
+                if (!bytes || bytes > cap) {
+                    cout << "error prefix needs " << bytes << " bytes, cap " << cap << endl;
+                    continue;
+                }
+                snapshot.resize(bytes);
+                if (llama_state_seq_get_data(ctx.get(), snapshot.data(), bytes, 0) != bytes) {
+                    snapshot.clear();
+                    cout << "error incomplete prefix snapshot" << endl;
+                    continue;
+                }
+                saved_ids = ids;
+            }
+            cout << snapshot.size() << endl;
+        } else if (op == "branch") {
+            int cut, limit, taps;
+            cin >> cut >> limit >> taps;
+            Components plan;
+            for (int j = 0; j < taps; ++j) {
+                Tap tap;
+                int changes;
+                cin >> tap.layer >> tap.pos >> changes;
+                for (int i = 0; i < changes; ++i) {
+                    string kind;
+                    int index;
+                    float scale;
+                    cin >> kind >> index >> scale;
+                    tap.scales[{kind,index}] = scale;
+                }
+                plan.add(tap);
+            }
+            auto ids = read_ids();
+            if (cut < 0 || cut >= int(ids.size()) || limit < 0 || int(ids.size()) + limit > length)
+                throw runtime_error("invalid branch length");
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            if (n == 2 && cut) {
+                if (int(saved_ids.size()) != cut || !equal(saved_ids.begin(), saved_ids.end(), ids.begin()) ||
+                    snapshot.empty() ||
+                    llama_state_seq_set_data(ctx.get(), snapshot.data(), snapshot.size(), 0) != snapshot.size()) {
+                    cout << "error invalid prefix restore" << endl;
+                    continue;
+                }
+            } else if (n == 1 && cut) {
+                Batch b(ctx.get());
+                for (int i = 0; i < cut; ++i) b.add(0, ids[i], i, i+1 == cut);
+                b.run(h);
+            }
+            h.rows.clear();
+            h.components = &plan;
+            Batch b(ctx.get());
+            for (int i = n == 0 ? 0 : cut; i < int(ids.size()); ++i)
+                b.add(0, ids[i], i, i+1 == int(ids.size()));
+            b.run(h);
+            h.components = nullptr;
+            if (!plan.error.empty()) {
+                cout << "error " << plan.error << endl;
+                continue;
+            }
+            const float * z = llama_get_logits_ith(ctx.get(), -1);
+            h.rows["logits"].assign(z, z + nv);
+            vector<llama_token> out;
+            for (int j = 0; j < limit; ++j) {
+                int id = max_element(z, z + nv) - z;
+                out.push_back(id);
+                if (llama_vocab_is_eog(vocab, id) || j+1 == limit) break;
+                Batch next(ctx.get());
+                next.add(0, id, int(ids.size()) + j, true);
+                next.run(h);
+                z = llama_get_logits_ith(ctx.get(), -1);
+            }
+            cout << h.rows.size() << '\n';
+            emit_rows();
+            emit_reply(out);
+            cout.flush();
         } else if (op == "trace") {                  // every row of each wanted tensor for one sequence
             auto ids = read_ids();
             llama_memory_clear(llama_get_memory(ctx.get()), true);
@@ -429,18 +658,7 @@ int main(int argc, char ** argv) try {
                 b.run(h);
                 for (auto [s, i] : live) emit(s, i);
             }
-            for (auto & ids : out) {
-                string text;
-                for (auto id : ids) {
-                    char buf[4096];
-                    int len = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
-                    if (len < 0) throw runtime_error("detokenization failed");
-                    if (!llama_vocab_is_eog(vocab, id)) text.append(buf, len);
-                }
-                cout << ids.size() << ' ' << llama_vocab_is_eog(vocab, ids.back()) << ' ' << text.size() << '\n';
-                for (auto id : ids) cout << id << ' ';
-                cout << '\n' << text;
-            }
+            for (auto & ids : out) emit_reply(ids);
             emit_pushed();
         } else throw runtime_error("unknown request");
     }

@@ -309,6 +309,10 @@ class Session:
             raise ValueError("a baseline needs the same cases. Name keys that differ on purpose in vary")
         if baseline is not None and baseline.split != run.split:
             raise ValueError("a baseline needs the same split")
+        if baseline is not None and getattr(run, "prefill_cut", None) != getattr(
+            baseline, "prefill_cut", None
+        ):
+            raise ValueError("a baseline needs the same prefill boundary")
         for k in by:
             if any(k not in c for c in run.cases):
                 raise ValueError(f"every case needs {k}")

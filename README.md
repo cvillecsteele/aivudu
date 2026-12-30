@@ -115,6 +115,20 @@ python examples/screen_to_adapter.py adapters/spelling-screen 28 30 32
 
 [The second](examples/screen_to_adapter.py) tests candidate sites against controls, compiles a candidate GGUF and compares the adapter with the original activation change on fresh contexts. The adapter approximates that change. Check its generated replies separately before drawing conclusions about behavior.
 
+### Test one head or expert
+
+Which contributions matter together? [Component branches](docs/api.md#component-branches) let you observe the heads and experts active at one supplied token, weaken or remove individual contributions, and see how later layers respond. Each alternative starts from the same prefix. These experiments temporarily change the live computation and leave the checkpoint untouched.
+
+The [example](examples/component_branches.py) compares a baseline, a scale-1 control, a half-strength expert, two single knockouts and their joint knockout. Use the model and llama.cpp setup above, including `llama-completion`. The example defaults to CPU. Add `--device gpu` for Metal. Choose a fresh output directory.
+
+```bash
+python examples/component_branches.py "$AIVUDU_MODEL" runs/component-example
+```
+
+In the [Metal test](docs/demiurge/components.md), removing expert 84 at layer 24 brought expert 113 into the layer 27 route and displaced expert 207. All six arms still began “11 is larger”. A route change alone cannot tell us whether another expert compensated.
+
+**Check the prefill boundary.** Restoring a prefix matched a fresh run split at the same token on the tested arms. Processing the whole prompt together changed scores on CPU and Metal. The example reports this difference. For a conclusion about ordinary inference, repeat each arm with `mode="full"`. See [how to diagnose a mismatch](docs/failures.md#prefill-differences).
+
 ### Choose a mechanism from the evidence
 
 What can the model already do, and what would help it do that at the right time? In the [arithmetic handoff](docs/handshake.md), the adapter supplied labels and controlled when to start the second operation. Qwen4 added the numbers, wrote the sum into ordinary generated text and used it to double the result. The adapter’s writers had zero weight on every digit.
@@ -259,6 +273,8 @@ python examples/governor_rebuild.py /tmp/governor.gguf
 
 Install the development extras with `uv pip install -e '.[dev]'` and run `python -m pytest -q`. For the local discovery probe integration, set `AIVUDU_MODEL` to the first shard as above and run `AIVUDU_PROBE_INTEGRATION=1 python -m pytest -q tests/test_probe.py`.
 
+The [component integration test](tests/test_component_probe.py) uses the same `AIVUDU_MODEL`. Run `AIVUDU_COMPONENT_DEVICE=cpu python -m pytest -qs tests/test_component_probe.py` or select `gpu` for Metal. The offline suite includes synthetic component checks.
+
 Full experimental reproductions, including the single latch, interlock, dynamics and reasoning benchmark, live in the companion [research](https://github.com/cvillecsteele/aivudu-research) and [archive](https://github.com/cvillecsteele/aivudu-archive) repositories. The [research guide](docs/research.md) shows how to combine them. The toolkit includes the compact inputs needed for its own examples and tests.
 
 ## Programming interfaces
@@ -268,6 +284,7 @@ Aivudu combines activation observation, analytical synthesis, counterfactual rep
 | Task | Implementation | Entry points |
 |---|---|---|
 | Observe, perturb and evaluate a behavior | [Discovery instruments](docs/api.md#the-five-instruments) | `lab.Runner`, `observe`, `contrast`, `perturb`, `screen`, `prune`, `evaluate`, `fit`, `lab.export` |
+| Compare head and expert contributions | [Component branches](docs/api.md#component-branches) | `Runner.history`, `History.branch`, `components.head`, `components.expert`, `components.shared` |
 | Test an adapter and label it | [Behavior check and label](docs/api.md#behavior-check-and-label) | `check.behavior`, `check.Judge`, `labels.label` |
 | Check interference and composition | [Spectrum API and results](docs/spectrum.md) | `InterferenceSpectrum`, `Case`, `StateCheck`, `baseline`, `assess`, `composition` |
 | Discover how to change a behavior | [Discovery API](docs/api.md#behavioral-discovery) | `Specification`, `Session`, `Budget`, `Evidence` |

@@ -2,7 +2,9 @@
 
 The toolkit includes the Python package, interfaces, probes and offline examples. The [**aivudu-research**](https://github.com/cvillecsteele/aivudu-research) repository contains the vision, reports, experimental designs, cases and runners. [**aivudu-archive**](https://github.com/cvillecsteele/aivudu-archive) preserves the versioned evidence, including failed experiments, control runs and full inventories.
 
-To reproduce the studies, clone the three repositories side by side. This needs Python 3.11+.
+The [Demiurge evaluation](demiurge/README.md) motivated an experimental [component API](api.md#component-branches) in this toolkit. The [validation record](demiurge/components.md) covers individual and joint knockouts on a synthetic comparison, the CPU and Metal measurements, and the limits of prefix reuse. The [PRD](demiurge/prd.md#implemented-slice) tracks which instruments are available. These checks need only this checkout and the listed local dependencies.
+
+To reproduce the companion studies, clone the three repositories side by side. This needs Python 3.11+.
 
 ```bash
 git clone https://github.com/cvillecsteele/aivudu.git

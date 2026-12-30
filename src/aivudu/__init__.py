@@ -8,6 +8,7 @@ Compiler and the top-level editing operations target the optional MLX backend.
 
 from . import (
     check,
+    components,
     composition,
     demos,
     discovery,
@@ -62,6 +63,7 @@ from .state_sequence import SequencePlan, Trace, compile_sequence
 
 __all__ = [
     "check",
+    "components",
     "composition",
     "demos",
     "discovery",
