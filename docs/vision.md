@@ -2,7 +2,7 @@
 
 *Construct mechanisms of cognition that live inside pretrained models.*
 
-December 29, 2026
+December 30, 2026
 
 ## The proposition
 
@@ -49,7 +49,9 @@ construct that intervention directly in weight space.
 
 Our central hypothesis is that robust discovery is upstream of successful
 intervention, and that the quality of discovery predicts the quality of the
-interventions that follow.
+interventions that follow. This is a dependency, not a prescribed sequence
+of work. Intervention and validation are themselves sources of discovery.
+Understanding and modification of the ecology develop together.
 
 The objective is not comprehensive interpretability. It is narrow,
 engineering-oriented comprehension: understanding enough of the relevant
@@ -76,7 +78,62 @@ The challenge is to produce an intended effect under intended circumstances,
 while keeping unintended consequences within acceptable bounds.
 
 This is a system identification problem, but the system of interest is a
-cognitive ecology.
+cognitive ecology. The very act of changing it can change what we need to
+understand.
+
+## The work is iterative
+
+Aftermarket modification is not a pipeline that begins with a complete
+specification, discovers a mechanism, synthesizes an intervention, and
+validates the result. That deceptively simple sequence assumes that we
+already understand the problem well enough to solve it.
+
+In practice, each investigation changes the next one. Discovery may show
+that a specification is incoherent, that an intended behavior is poorly
+measured, or that a seemingly attractive mechanism has no useful leverage.
+An intervention may reveal a dependency that no observation had exposed.
+Validation may show that invoking the right process at the wrong moment
+does more harm than good.
+
+These are discoveries, not merely setbacks in synthesis. They cause the
+investigator to revise the specification, the local model of the ecology,
+the intervention architecture, or the experimental method.
+
+Our work on broad personality modification illustrates this. Distributed
+steering could induce the intended trait but produced interference and
+runaway repetition. Progress required clarifying the intended trait,
+protecting prompt processing and protected responses, introducing a brake,
+and changing when the intervention began to act. Increasing strength was
+not the principal solution. A later candidate passed its finite behavioral,
+accuracy and preservation tests, but important failure modes remained.
+Neither the generality of the method nor the necessity of every part had
+been established.
+
+We learned what to build partly by observing what we broke.
+
+This is the art of intervention in a cognitive ecology: deciding what
+change is appropriate in a system whose processes are already active and
+interdependent, and whose response to modification is only partly known.
+
+There are recurring activities, but no mandatory order:
+
+- Specify or revise the desired behavior and its context of use.
+- Discover relevant signals, relationships, leverage and uncertainties.
+- Propose, construct and compare intervention architectures.
+- Examine invocation, downstream effects, interaction and interference.
+- Validate behavior and preservation against the requirements.
+- Revise the understanding of the ecology in light of the evidence.
+- Decide whether to continue, accept, reject or abandon the design.
+
+These activities form an iterative investigation, not a series of gates
+through which every project must pass exactly once. A simple intervention
+may require little discovery. A difficult one may require several cycles
+of investigation before we know what the right question is.
+
+Iteration is not an excuse for endless tuning or for changing the criteria
+after a result is known. Exploratory work may revise a design or an assay.
+A revised design must earn confirmation against fresh evidence under the
+revised criteria.
 
 ## Comprehension in service of engineering
 
@@ -123,8 +180,14 @@ These dimensions are not a checklist to exhaust on every investigation.
 They are questions to ask when evidence or uncertainty makes them relevant.
 
 A useful discovery process should have a stopping criterion. Once it has
-produced enough evidence to support a design and quantify the important
-risks, further investigation must justify its cost.
+produced enough evidence to support a design and characterize the important
+risks and uncertainties, further investigation must justify its cost.
+
+Discovery may also end because a different intervention architecture is
+more promising, the assay is uninformative, exact execution is cheaper
+than further prediction, or the available evidence and budget cannot
+support a defensible design. Knowing when not to proceed is part of its
+value.
 
 ## A model of the model
 
@@ -149,7 +212,21 @@ inadequate approximation or an intervention that changes the very processes
 on which its design depends.
 
 Counterfactual experiments, replay when its fidelity permits, and exact
-execution allow these local models to be challenged and refined.
+execution allow these local models to be challenged and refined. Functional
+imaging can help survey the model before committing to particular sites
+or mechanisms. Observed activity, readable information and causal influence
+must remain distinct.
+
+These instruments have to earn their complexity. Our exploratory imaging
+work demonstrated that a multimodal model could nominate useful intervention
+sites and predict conditional effects. Prospective comparisons did not,
+however, establish an advantage over simpler heuristics for locating leverage,
+or over text alone for predicting the behavioral effects of one adapter.
+Cheap exact execution can also make elaborate prediction uneconomic.
+
+The relevant question is not which instrument is most sophisticated. It is
+which evidence is sufficient to make the next engineering decision, and at
+what cost.
 
 A process need not have fixed properties independent of its surroundings.
 Its role may depend on the task, the activity of other processes, or which
@@ -159,6 +236,8 @@ conditions of validity may be more useful than a catalog of isolated parts.
 The map is always provisional. Introducing a mechanism may change the
 relationships that the map describes. Part of discovery is establishing
 whether previously observed relationships still hold in the modified model.
+A failed prediction is a reason to revisit the model of the ecology, not
+necessarily a reason to increase the strength of the intervention.
 
 ## Leverage, invocation and interference
 
@@ -172,8 +251,8 @@ Three questions must remain distinct.
 A writer with strong but indiscriminate leverage is not necessarily a bad
 writer. It may need a selective invocation mechanism. A semantic reader that
 accurately detects a concept is not necessarily a good guard for that
-writer. Even a correctly invoked intervention may have unacceptable effects
-on other processes.
+writer. Even a correctly invoked intervention may have no downstream leverage
+in its current context, or have unacceptable effects on other processes.
 
 These are different failures, calling for different engineering responses.
 
@@ -187,6 +266,59 @@ be evaluated against the specification.
 Interference is, in part, a question of coexistence. It must be measured
 with respect to the behavior we wish to preserve, rather than inferred from
 the mathematical separation of weight updates alone.
+
+The operating envelope describes the circumstances in which an intervention
+has a useful effect, has no useful effect, or causes unacceptable changes.
+Both the envelope and our uncertainty about it are engineering results.
+A mechanism that works under one wording or at one inference position
+should not be presumed to work elsewhere.
+
+## Validation is part of discovery
+
+The first questions of validation are: what question are we trying to answer,
+and what is the context of use?
+
+A model that produces the intended behavior on a particular test may be
+unsuitable for a different application. The evidence appropriate to an
+exploratory research demonstration is not the evidence required to deploy
+an always-loaded adapter in a consequential system.
+
+For a proposed use, the investigator must define:
+
+- The desired behavior and the circumstances in which it is wanted.
+- The capabilities, instructions and behaviors that must be preserved.
+- What constitutes an unacceptable effect, including rare but serious ones.
+- The population of inputs, contexts and inference conditions to which the
+  claims apply.
+- The measurements, controls, uncertainty and acceptance criteria adequate
+  to support those claims.
+
+Validation is difficult because behavior is varied and often ambiguous.
+A changed output need not be worse. An unchanged greedy answer does not
+establish that its probability distribution was preserved. A favorable logit
+margin need not change the answer. A passing sample does not establish
+reliability throughout the intended operating envelope.
+
+It is tempting to spend most of the effort constructing a clever mechanism.
+In potentially consequential uses, demonstrating its acceptable behavior
+may dominate the cost of the entire project. The toolkit must help make that
+work repeatable and auditable, not pretend to make it unnecessary.
+
+The results of validation should also inform the next investigation.
+Interference may expose missing conditions for invocation, an unsuitable
+actuation direction, an interaction among introduced mechanisms, or an
+incorrect understanding of native capabilities. The response may be a
+change in architecture rather than another adjustment of parameters.
+
+Exploratory observations and failed candidates belong in the record, as do
+frozen specifications, controls, independent tests and the limits of the
+conclusions. A fresh confirmation set is necessary when earlier results
+have informed the design. Confidence must be commensurate with the evidence.
+
+The objective is a defensible stopping decision, not a claim of exhaustive
+knowledge of the ecology. Aivudu may conclude that an intervention is
+adequate for a specified use, that it is inadequate, or that the evidence
+is insufficient to decide.
 
 ## Discovery informs architecture
 
@@ -218,6 +350,11 @@ a different architecture rather than a larger dose of the same intervention.
 
 Discovery therefore informs not just where to intervene and with what
 parameters, but what kind of mechanism should be introduced into the ecology.
+
+Synthesis may in turn become an experiment that reveals new requirements.
+A broad behavior that responds to distributed steering may require selective
+invocation, temporal control or feedback to make that response useful.
+These requirements need not be apparent before the first intervention.
 
 ## Recruit existing competencies
 
@@ -265,6 +402,13 @@ the sum of their individually observed effects.
 
 Composability is therefore a question of ecological compatibility.
 
+An individually weak intervention may contribute substantially in combination.
+Discovery of a useful site in isolation, construction of a useful combination,
+and pruning of unnecessary contributions from that combination are different
+problems. Evidence from one must not be mistaken for evidence about another.
+Selective influence may reside in the organization of a set of interventions,
+rather than in any of its members considered alone.
+
 The engineering objective is not to eliminate every measurable perturbation.
 It is to produce the specified behavior within acceptable constraints,
 while understanding the interactions that matter to its reliability.
@@ -295,12 +439,33 @@ instruments that the operator can compose:
 - Retain findings and their provenance.
 
 The operator may invent the experiment. It should not have to reinvent the
-instrumentation.
+instrumentation, discover an undocumented facility by accident, or write
+bespoke infrastructure to maintain experimental records, construct controls,
+or evaluate a new candidate.
 
-A harness that orchestrates discovery and synthesis is a natural eventual
-development. It must be founded on instruments demonstrated to be useful
-in unfamiliar investigations, rather than encode a premature theory of
-how discovery ought to proceed.
+There is a useful distinction between craftsmanship and art. Craftsmanship
+is knowing how to do something: technique. Art is knowing when to stop.
+Aivudu should embody the craftsmanship. The investigator must exercise
+the art. Engineering discipline requires that a stopping decision be
+defensible in light of the intended use, evidence and residual uncertainty.
+
+A harness that supports investigation is a natural eventual development.
+It should not encode a premature theory of how discovery ought to proceed,
+or force the work into a linear sequence. It should help an investigator
+choose instruments in light of current evidence, preserve and revisit
+hypotheses, compare alternative architectures, allocate an experimental
+budget, and distinguish exploration from confirmation.
+
+The harness should make it easier to discover what needs to be measured,
+not just execute a measurement. It should surface relevant prior findings,
+including null results and known limitations, without presuming that a
+mechanism learned in one context is appropriate in another.
+
+The foundation is a set of reliable, discoverable instruments that have
+demonstrated their usefulness in unfamiliar investigations. Progress
+towards a harness can be measured by how much bespoke engineering a
+frontier model needs to conduct a new investigation, and by the quality
+and cost of its results, not simply by the number of available functions.
 
 ## Knowledge as a cumulative asset
 
@@ -312,6 +477,12 @@ curves, interference measurements, failed hypotheses and validated assays
 can all contribute to an accumulating body of engineering knowledge.
 Knowledge of existing competencies, their conditions of invocation, and
 their interactions with introduced mechanisms belongs in that body too.
+
+The trajectory of an investigation is itself useful evidence: what was
+tried, why the hypothesis changed, which measurements were inconclusive,
+which designs failed, and why the investigator stopped. The commons should
+retain evidence about the process of discovery as well as its successful
+outcomes.
 
 Evidence must retain its relationship to the exact checkpoint, experimental
 conditions, measurement methods and uncertainty. A result observed on one
@@ -342,8 +513,15 @@ Characterizing the limits of aftermarket programmability is as valuable as
 demonstrating its possibilities. Composability is to be measured, not presumed.
 
 Traditional training, prompting and external orchestration remain valuable.
-Aivudu is a complementary way of modifying and augmenting models, not an
-argument that the other methods should disappear.
+Direct modification is a fourth modality of changing model behavior,
+qualitatively distinct from the other three. Aivudu is a complementary
+way of modifying and augmenting models, not an argument that the other
+methods should disappear.
+
+Its viability is not predicated on direct synthesis winning every comparison
+with training or prompting. The question is whether the new modality affords
+useful capabilities, properties or engineering options in particular contexts,
+at acceptable cost and risk.
 
 Where feasible, interventions should be directly synthesized, reversible
 LoRAs on frozen checkpoints, deployable in ordinary inference runtimes
@@ -364,6 +542,10 @@ should establish whether engineering-oriented discovery:
 - Identifies native competencies that can be recruited at different scales,
   and the conditions under which that recruitment works.
 - Becomes more valuable through the accumulation of verified knowledge.
+- Enables the investigator to revise a design or abandon an unpromising
+  approach in response to discovery and validation.
+- Reduces bespoke experimental engineering without compromising the
+  quality of evidence.
 
 These claims require prospective tests on fresh behaviors and contexts,
 comparison with simpler discovery or intervention strategies, meaningful
@@ -392,12 +574,15 @@ metaphor simply because it is appealing.
 ## The destination
 
 Aivudu is a constructive counterpart to mechanistic interpretability:
-a toolkit for engineering cognitive ecologies.
+a workbench for experimental cognitive ecology.
 
-Discovery characterizes the relevant part of an ecology. Synthesis
-introduces or modifies mechanisms within it. Interference and composability
-test whether the resulting ecology supports the desired behavior and
-preserves the capabilities that matter.
+Discovery characterizes the relevant part of an ecology. Intervention
+introduces or modifies mechanisms within it. Validation tests whether the
+resulting ecology supports the desired behavior and preserves the
+capabilities that matter. Its results may change our understanding of the
+ecology, and thereby the next discovery, intervention or validation task.
+
+These are mutually informing activities. They are not an assembly line.
 
 The eventual measure of success will not be the number of instruments
 Aivudu contains, the complexity of its mechanisms, or the elegance of its
@@ -405,16 +590,19 @@ solvers.
 
 It will be the ability of an AI investigator to take an unfamiliar behavioral
 specification, acquire just enough predictive understanding of the model's
-cognitive ecology, design a suitable intervention and establish whether it
-works.
+cognitive ecology, design and revise interventions, and establish whether
+the resulting behavior is acceptable for the intended use. It should also
+be able to recognize when continuing is not justified.
 
 The goal is not to replace the model's cognition, but to learn how to work
 with it, regulate it and extend it.
 
-Discovery is not an end in itself. It is the foundation of predictable
-intervention.
+Discovery is hard. Intervention is subtle. Validation is time-consuming
+and ambiguous. All three are iterative.
 
-Synthesis is how discovery is put to work.
+Discovery is not an end in itself. It is the foundation of predictable
+intervention. Synthesis is how discovery is put to work. Validation is how
+we decide whether the change is worth making.
 
 ## References and intellectual influences
 
