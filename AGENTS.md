@@ -17,6 +17,10 @@ python -m pytest -q tests/test_quickstart.py
 
 Both scripts print one JSON object to stdout and run offline on CPU after installation. The coupling example rescores saved traces. Expect a verified response and a failed `silent-source` control. A zero exit code means the measurement ran. The [workshop program](README.md#program-a-memory-in-python) should report `"matches_reference": true`, which verifies the adapter bytes. Neither script runs Qwen4.
 
+## GPU use
+
+Before significant use of the GPU, you must supply an estimate of the wall-clock time it will require, based on previous runs, and obtain the user's approval.
+
 ## Investigate an unfamiliar behavior
 
 Start with what the model already does. Specify the desired change, when it should occur, what must survive, how to score both and the available budget. Check the unmodified model on representative cases. Read sample replies to catch blind spots in the scorer. If the problem does not appear, report the conditions tested.
