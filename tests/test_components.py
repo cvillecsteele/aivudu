@@ -541,3 +541,61 @@ def test_interventional_ranking(runner, monkeypatch, direction, sign):
             pair.rank([x, x], assay)
         with pytest.raises(ValueError, match="distinct"):
             pair.rank([c.route(24)], assay)
+
+
+def test_complete_recurrent_bank_mask():
+    from aivudu.component_memory import masks
+
+    sites = [c.state(i, j) for i in range(40) if i % 4 != 3 for j in range(32)]
+    assert len(sites) == 960
+    assert masks(sites[:480], dict.fromkeys(sites[479:]), "restore") == tuple(sites)
+    assert masks(reversed(sites), {}, "split") == tuple(sites)
+    with pytest.raises(ValueError, match="960"):
+        masks(sites, {c.convolution(0, 0): None}, "split")
+    with pytest.raises(ValueError, match="overlap"):
+        masks(sites[1:], {c.state(38, 31, 0): None}, "restore")
+    with pytest.raises(ValueError, match="boundary"):
+        masks(sites, {}, "full")
+
+
+def test_matrix_retention(runner, monkeypatch):
+    original = runner.lab._branch
+    sites = [c.state(24, j) for j in (0, 1, 4, 31)]
+    corrupt = False
+
+    def fake(ids, cut, mode, plan, limit, memory, timeline):
+        data, result = original(ids, cut, mode, plan, limit)
+        before = np.arange(524288, dtype="f4") - 100000
+        data["state-24"] = before
+        data["end-24"] = before.copy()
+        out = data["applied-state-24"] = before.copy()
+        for layer, conv, start, factor in memory:
+            assert layer == 24 and not conv
+            out[start : start + 16384] = before[start : start + 16384] * factor if factor else 0
+        if corrupt:
+            out[40000] += 1
+        return data, result
+
+    monkeypatch.setattr(runner.lab, "_branch", fake)
+    with runner.history(CASE) as h:
+        for value in (True, -1, 1.5, np.nan, np.inf, "1"):
+            with pytest.raises(ValueError):
+                h.branch(retention={sites[0]: value})
+        for site in (c.convolution(24, 5), c.state(24, 0, 1)):
+            with pytest.raises(ValueError):
+                h.branch(retention={site: 1})
+        with pytest.raises(ValueError):
+            h.branch(retention={sites[0]: 0}, mode="full")
+        with pytest.raises(ValueError):
+            h.branch(retention={sites[0]: 0}, transplant={sites[0]: None})
+        with pytest.raises(ValueError):
+            h.branch(retention={sites[0]: 0}, states=[c.state(24, 0, 1)])
+        factors = dict(zip(sites, (0, 1, 0.375, 0.625), strict=True))
+        arm = h.branch(retention=factors)
+        assert len(arm.run.exposures[0]) == len(factors)
+        assert len(arm.run.intervention["retention"]) == 4
+        assert arm.memory[sites[0]].applied.tobytes() == bytes(65536)
+        assert not arm.memory[sites[1]].delta
+        corrupt = True
+        with pytest.raises(RuntimeError, match="readback"):
+            h.branch(retention=factors)

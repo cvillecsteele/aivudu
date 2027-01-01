@@ -516,7 +516,7 @@ The anchor is a unique literal in the rendered prompt, a schedule selecting one 
 
 #### Transplant memory once
 
-`c.state(layer, head)` selects one 128 × 128 recurrent matrix in Qwen4 runtime order. Add `value` to select one row across keys and `key` to select a single entry. `c.convolution(layer, channel)` selects three stored samples from one of 8192 channels. Add `slot` to select one runtime sample. Attention layers have neither bank. Choose up to 256 nonoverlapping addresses in `states`.
+`c.state(layer, head)` selects one 128 × 128 recurrent matrix in Qwen4 runtime order. Add `value` to select one row across keys and `key` to select a single entry. `c.convolution(layer, channel)` selects three stored samples from one of 8192 channels. Add `slot` to select one runtime sample. Attention layers have neither bank. Choose up to 960 nonoverlapping addresses across `states` and `transplant` combined. This allows all 30 recurrent layers × 32 matrices in one branch (60 MiB of float32 values per copy). Convolution memory and attention KV remain separate. Use split or restored execution. The limit on aligned layer-position observations remains 256.
 
 `pair.transplant(*addresses)` copies just those values from the donor **before** the first aligned update, even if observation offsets start later. The hook checks the entire edited bank byte for byte, including untouched entries. The model then processes the suffix normally. KV and other banks receive no direct edits. Later updates may change them. The lower-level equivalent is `h.branch(states=[matrix], transplant={matrix: donor})` with a donor obtained from `source.donor(matrix)`. Donors always supply pre-update values.
 
@@ -661,3 +661,26 @@ To protect a mechanism whose original rows are gone, pass `(space.basis * space.
 | `capacity(site, direction=None, adapter=None)` | Ranks, remaining dimensions, retained part of a direction and claim states. A claim verified under another adapter reads `revalidate`. |
 
 Remaining rank is geometric. It does not show that the remaining directions can control anything.
+
+### One-time recurrent retention
+
+At a split or restored boundary, use `h.branch(retention={components.state(24, 5): 0.75})`
+to keep three quarters of the live pre-update matrix once. Factors are finite
+numbers in [0,1]. Zero writes positive float32 zeros. One preserves the bytes.
+Only entire recurrent matrices are supported. Donors must address disjoint
+storage. The journal records factors, displacement and bank hashes. Complete
+bank readback is checked against a Python reconstruction before returning.
+
+### Native recurrent regulation
+
+Use aivudu.regulation.history(lab, ids, cut, layers) as a context manager.
+The yielded callable takes a layer to Pulse sequence mapping, optional
+per-(layer, head) state retention, greedy limit, mode (restore or split)
+and component watch layers at the decision. It returns the raw arrays and
+reply. Pulse(offset, head, log_keep, beta_drive) shifts log retention and
+the beta preactivation once at the suffix-relative offset. The suffix is at
+most 512 tokens. Full drive readbacks include all unselected entries.
+Use trajectory to reconstruct a head in value-by-key order. It returns
+columns prior norm, alpha, beta, innovation norm, write norm, state norm,
+read norm, followed by a separate array of reads and the terminal matrix.
+The low-level interface leaves journaling and budget accounting to its caller.

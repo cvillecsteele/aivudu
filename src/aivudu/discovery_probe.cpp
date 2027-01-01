@@ -58,6 +58,7 @@ struct Bank {
     bool conv = false;
     string key;
     map<int, vector<float>> patches;
+    map<int, float> retention;
 
     string apply(ggml_tensor * t, map<string, vector<float>> & rows) const {
         const int n = conv ? 3*8192 : 128*128*32;
@@ -68,20 +69,33 @@ struct Bank {
         auto & before = rows[key];
         before.resize(n);
         ggml_backend_tensor_get(t, before.data(), 0, n*4);
-        if (patches.empty()) return {};
+        if (patches.empty() && retention.empty()) return {};
+        auto updates = patches;
+        for (auto [start, factor] : retention) {
+            if (conv || start < 0 || start % 16384 || start > n - 16384)
+                return "invalid retention mask";
+            vector<float> block(16384, 0.f);
+            for (int i = 0; i < 16384; ++i) {
+                if (!isfinite(before[start+i])) return "nonfinite state";
+                if (factor != 0) block[i] = before[start+i] * factor;
+            }
+            if (!updates.emplace(start, std::move(block)).second)
+                return "duplicate memory edit";
+        }
         auto expected = before;
         int end = 0;
-        for (const auto & [start, data] : patches) {
+        for (const auto & [start, data] : updates) {
             if (start < end || size_t(start) + data.size() > expected.size())
                 return "invalid bank mask";
             copy(data.begin(), data.end(), expected.begin()+start);
             end = start + int(data.size());
         }
-        for (const auto & [start, data] : patches)
+        for (const auto & [start, data] : updates)
             ggml_backend_tensor_set(t, data.data(), start*4, data.size()*4);
         vector<float> actual(n);
         ggml_backend_tensor_get(t, actual.data(), 0, n*4);
         if (memcmp(actual.data(), expected.data(), n*4)) return "bank integrity failure at " + key;
+        if (!retention.empty()) rows["applied-"+key] = std::move(actual);
         return {};
     }
 };
@@ -92,18 +106,73 @@ struct Components {
     map<string, Bank> banks;
     bool timeline = false;
 
-    void memory(int layer, bool conv, int start, vector<float> data) {
+    void memory(int layer, bool conv, int start, vector<float> data, float factor = -1) {
         string suffix = "-" + to_string(layer);
         // Layer 1 also has an earlier, unrelated 9-wide convolution buffer.
         string name = (conv ? "conv_state_at" : "state_predelta") + suffix + (conv && layer==1 ? "#1" : "#0");
         auto & bank = banks[name];
         bank.conv = conv;
         bank.key = (conv ? "conv" : "state") + suffix;
+        if (factor >= 0 && !bank.retention.emplace(start, factor).second)
+            throw runtime_error("repeated retention");
         if (!data.empty() && !bank.patches.emplace(start, std::move(data)).second)
             throw runtime_error("repeated state edit");
         if (!conv) banks["new_state"+suffix+"#0"].key = "end"+suffix;
     }
     string error;
+
+    struct Pulse { int offset, head; float log_keep, beta_drive; };
+    map<int, vector<Pulse>> regulation;
+    map<string, pair<string,int>> traces;
+
+    void regulate(int layer, int count) {
+        if (layer<0 || layer>=40 || layer%4==3 || count<0 || count>512*32 || regulation.count(layer))
+            throw runtime_error("bad regulation plan");
+        auto & seq = regulation[layer];
+        set<pair<int,int>> seen;
+        for (int i=0; i<count; ++i) {
+            Pulse p;
+            if (!(cin >> p.offset >> p.head >> p.log_keep >> p.beta_drive) ||
+                p.offset<0 || p.offset>=512 || p.head<0 || p.head>=32 ||
+                !isfinite(p.log_keep) || p.log_keep>0 || p.log_keep < -32 ||
+                !isfinite(p.beta_drive) || abs(p.beta_drive)>32 || !seen.emplace(p.offset,p.head).second)
+                throw runtime_error("invalid recurrent pulse");
+            seq.push_back(p);
+        }
+        memory(layer,false,0,{});
+        for (string k : {"hc_mixed","beta_alpha","beta_sigmoid","gate","q_conv_predelta",
+                         "k_conv_predelta","conv_output_silu"})
+            traces[k+"-"+to_string(layer)+"#0"] = {k,layer};
+    }
+
+    void observe_gate(ggml_tensor * t, const string & name, size_t n, map<string,vector<float>> & rows) {
+        auto [kind,layer] = traces.at(name);
+        string key = kind+"-"+to_string(layer);
+        if (t->type!=GGML_TYPE_F32 || !ggml_is_contiguous(t) || rows.count(key)) {
+            error="invalid regulation layout "+key;
+            return;
+        }
+        vector<float> & x=rows[key];
+        x.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t,x.data(),0,x.size()*4);
+        if (kind!="gate" && kind!="beta_alpha") return;
+        size_t width = kind=="gate" ? 32 : 64;
+        if (x.size()!=width*n || size_t(t->ne[0])!=width) {
+            error="gate width mismatch "+key;
+            return;
+        }
+        rows["before_"+key]=x;
+        for (auto p : regulation.at(layer)) {
+            if (size_t(p.offset)>=n) { error="pulse beyond suffix"; return; }
+            size_t i=p.offset*width+p.head;
+            float shift=kind=="gate" ? p.log_keep : p.beta_drive;
+            x[i]+=shift;
+            ggml_backend_tensor_set(t,&x[i],4*i,4);
+        }
+        vector<float> actual(x.size());
+        ggml_backend_tensor_get(t,actual.data(),0,x.size()*4);
+        if (memcmp(x.data(),actual.data(),x.size()*4)) error="gate integrity failure "+key;
+    }
 
     void add(const Tap & tap) {
         auto bind = [&](const string & name, const string & kind) {
@@ -121,6 +190,7 @@ struct Components {
 
     void apply(ggml_tensor * t, const string & name, const vector<Row> & at,
                map<string, vector<float>> & rows) {
+        if (traces.count(name)) { observe_gate(t,name,at.size(),rows); return; }
         if (auto it = banks.find(name); it != banks.end()) {
             error = it->second.apply(t, rows);
             return;
@@ -267,7 +337,7 @@ bool hook(ggml_tensor * t, bool ask, void * data) {
                 to_string(t->ne[1]) + "," + to_string(t->ne[2]) + "," + to_string(t->ne[3]));
             return false;
         }
-        bool need = (h.components && (h.components->nodes.count(k) || h.components->banks.count(k))) || (h.capturing && h.want.count(k)) || h.edits.count(k);
+        bool need = (h.components && (h.components->nodes.count(k) || h.components->banks.count(k) || h.components->traces.count(k))) || (h.capturing && h.want.count(k)) || h.edits.count(k);
         if (need) h.asked[to_string(reinterpret_cast<uintptr_t>(t))] = k;
         return need;
     }
@@ -537,8 +607,16 @@ int main(int argc, char ** argv) try {
             }
             for (int i = 0; i < banks; ++i) {
                 int layer, conv, start, size;
-                if (!(cin >> layer >> conv >> start >> size) || size < 0 || size > 128*128)
+                if (!(cin >> layer >> conv >> start >> size) || size < -2 || size > 128*128)
                     throw runtime_error("bad bank data");
+                if (size == -2) { plan.regulate(layer,start); continue; }
+                if (size == -1) {
+                    float factor;
+                    if (conv || !(cin >> factor) || !isfinite(factor) || factor < 0 || factor > 1)
+                        throw runtime_error("invalid retention");
+                    plan.memory(layer, false, start, {}, factor);
+                    continue;
+                }
                 vector<float> data(size);
                 if (size && (cin.get() != '\n' || !cin.read(reinterpret_cast<char *>(data.data()), 4*size)))
                     throw runtime_error("short bank data");

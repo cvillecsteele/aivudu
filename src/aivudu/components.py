@@ -483,6 +483,7 @@ class History:
         events=None,
         states=(),
         transplant=None,
+        retention=None,
         timeline=False,
         watch=(),
         later=None,
@@ -514,7 +515,22 @@ class History:
         if transplant is not None and not isinstance(transplant, Mapping):
             raise ValueError("transplant must map memory addresses to donors")
         transplant = dict(transplant or {})
-        sites = banks_api.masks(states, transplant, mode)
+        if retention is not None and not isinstance(retention, Mapping):
+            raise ValueError("retention must map recurrent matrices to factors")
+        retention = dict(retention or {})
+        for site, factor in retention.items():
+            if (
+                not isinstance(site, banks_api.Memory)
+                or site.bank != "state"
+                or site.width != 16384
+                or site in transplant
+            ):
+                raise ValueError("retention requires disjoint recurrent matrices")
+            if type(factor) not in (int, float) or not 0 <= factor <= 1:
+                raise ValueError("retention must be finite and in [0,1]")
+            retention[site] = float(factor)
+        memory_edits = transplant.keys() | retention.keys()
+        sites = banks_api.masks(states, memory_edits, mode)
         if any(not isinstance(v, Donor) or k != v.site for k, v in transplant.items()):
             raise ValueError("memory donor and recipient addresses must match")
         parents = [self.id]
@@ -543,14 +559,19 @@ class History:
             if not sites and not timeline:
                 return runner.lab._branch(*args)
             banks = [
-                (k.layer, k.bank == "conv", k.start, transplant[k].data if k in transplant else b"")
+                (
+                    k.layer,
+                    k.bank == "conv",
+                    k.start,
+                    transplant[k].data if k in transplant else retention.get(k, b""),
+                )
                 for k in sites
             ]
             return runner.lab._branch(*args, memory=banks, timeline=tokens if timeline else ())
 
         (raw, row), cost = runner.session.measure("branch", call)
         layers = {k: _observe(raw, *k, changes, vectors) for k, changes in plan.items()}
-        reads, mem_summary, banks = banks_api.observe(raw, sites, transplant)
+        reads, mem_summary, banks = banks_api.observe(raw, sites, transplant, retention)
         logits = raw["logits"].astype(float)
         if not np.isfinite(logits).all() or any(t >= len(logits) for t in tokens):
             raise ValueError("invalid logits or out-of-vocabulary token")
@@ -603,9 +624,13 @@ class History:
                     for k in sorted(transplant)
                 ],
             )
-            if edits or transplant or self._request["adapters"]
+            if edits or transplant or retention or self._request["adapters"]
             else None,
         )
+        if retention:
+            request["intervention"]["retention"] = [
+                dict(site=asdict(k), factor=retention[k], delta=reads[k].delta) for k in sorted(retention)
+            ]
         summary = [
             dict(
                 position=x.position,
@@ -644,7 +669,7 @@ class History:
                 0,
                 status.get((pos, k)) != "unrouted",
             )
-            for pos, k in [*sorted(edits), *((self.position, k) for k in sorted(transplant))]
+            for pos, k in [*sorted(edits), *((self.position, k) for k in sorted(memory_edits))]
         ]
         run = Run(
             id=identity,

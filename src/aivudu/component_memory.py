@@ -59,12 +59,16 @@ class MemoryRead:
         return float(np.linalg.norm(self.applied - self.before))
 
 
+# One complete 128 x 128 matrix for each head in every recurrent layer.
+MAX_MEMORY_ADDRESSES = 30 * 32
+
+
 def masks(states, transplant, mode):
     chosen = set(states) | set(transplant)
     if chosen and mode == "full":
         raise ValueError("boundary memory requires split or restore")
-    if len(chosen) > 256 or any(not isinstance(s, Memory) for s in chosen):
-        raise ValueError("choose at most 256 memory addresses")
+    if len(chosen) > MAX_MEMORY_ADDRESSES or any(not isinstance(s, Memory) for s in chosen):
+        raise ValueError(f"choose at most {MAX_MEMORY_ADDRESSES} memory addresses")
     ordered = tuple(sorted(chosen))
     for a, b in zip(ordered, ordered[1:], strict=False):
         if (a.layer, a.bank) == (b.layer, b.bank) and a.start + a.width > b.start:
@@ -72,7 +76,7 @@ def masks(states, transplant, mode):
     return ordered
 
 
-def observe(raw, sites, transplant):
+def observe(raw, sites, transplant, retention=None):
     """Commit the independent whole-bank expectation to evidence without saving raw banks."""
     reads, summaries, banks = {}, [], []
     for layer, bank in sorted({(s.layer, s.bank) for s in sites}):
@@ -84,12 +88,17 @@ def observe(raw, sites, transplant):
             if row is None or row.shape != (size,) or not np.isfinite(row).all():
                 raise RuntimeError(f"missing or invalid memory bank {key}")
         applied = before.copy()
+        scaled = False
         for s in sites:
             if (s.layer, s.bank) != (layer, bank):
                 continue
             idx = slice(s.start, s.start + s.width)
             if s in transplant:
                 applied[idx] = transplant[s].vector
+            elif retention and s in retention:
+                scaled = True
+                factor = np.float32(retention[s])
+                applied[idx] = before[idx] * factor if factor else np.float32(0)
             read = MemoryRead(
                 before[idx].copy(), applied[idx].copy(), None if end is None else end[idx].copy()
             )
@@ -102,6 +111,10 @@ def observe(raw, sites, transplant):
                     end_norm=None if end is None else float(np.linalg.norm(read.end)),
                 )
             )
+        if scaled:
+            actual = raw.get("applied-" + key)
+            if actual is None or actual.tobytes() != applied.tobytes():
+                raise RuntimeError(f"retention readback mismatch at {key}")
         banks.append(
             dict(
                 bank=key,

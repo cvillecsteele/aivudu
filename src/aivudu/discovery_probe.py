@@ -247,12 +247,12 @@ class Lab:
                 self._send("release 0")
                 self._ready()
 
-    def _branch(self, ids, cut, mode, plan, limit, memory=(), timeline=()):
+    def _branch(self, ids, cut, mode, plan, limit, memory=(), timeline=(), regulation=()):
         """Run a fixed suffix, collect selected rows and optionally decode greedily."""
         if not self._reserved:
             raise RuntimeError("branch needs an open history")
         code = ("full", "split", "restore").index(mode)
-        header = f"branch {code} {cut} {limit} {len(plan)} {len(memory)} {len(timeline)}"
+        header = f"branch {code} {cut} {limit} {len(plan)} {len(memory) + len(regulation)} {len(timeline)}"
         body = bytearray((" ".join(map(str, timeline)) + "\n").encode())
         for (pos, layer), edits in plan.items():
             body.extend(f"{layer} {pos} {len(edits)}\n".encode())
@@ -260,7 +260,14 @@ class Lab:
                 scale, data = (action, b"") if isinstance(action, float) else (1, action.data)
                 body.extend(f"{address.kind} {address.index} {scale} {len(data) // 4}\n".encode())
                 body.extend(data)
+        for layer, seq in regulation:
+            body.extend(f"{layer} 0 {len(seq)} -2\n".encode())
+            for p in seq:
+                body.extend(f"{p.offset} {p.head} {p.log_keep} {p.beta_drive}\n".encode())
         for layer, conv, start, data in memory:
+            if isinstance(data, float):
+                body.extend(f"{layer} {int(conv)} {start} -1 {data}\n".encode())
+                continue
             body.extend(f"{layer} {int(conv)} {start} {len(data) // 4}\n".encode())
             body.extend(data)
         body.extend(f"{len(ids)} {' '.join(map(str, ids))}\n".encode())
